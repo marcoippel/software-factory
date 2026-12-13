@@ -6,7 +6,7 @@
       "name": "software-factory",
       "source": "./plugins/software-factory",
       "description": "Issue-to-draft-PR software factory with Spec Kit, harness adapters and platform adapters.",
-      "version": "0.2.1"
+      "version": "0.2.2"
     }
   ]
 }
