@@ -1,0 +1,60 @@
+# docker: build and push the software-factory container image to ghcr.io.
+#
+# When does this run?
+#   - On every push to main (so the image is always up to date with the code).
+#   - On every version tag (v*), so a release also ships a tagged image.
+#
+# The image is published to: ghcr.io/marcoippel/software-factory
+# Tags:
+#   :latest   -> always points to the most recent push on main
+#   :v1.2.3   -> pinned to a release tag
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+# Writing is needed to push the image to the GitHub Container Registry.
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Log in to ghcr.io using the automatically provided GITHUB_TOKEN.
+      # No manual secret needed: GITHUB_TOKEN already has packages:write.
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Determine which tags to apply to the image.
+      #   - main branch  -> :latest
+      #   - v* tag       -> :v1.2.3  and  :latest
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/marcoippel/software-factory
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+
+      # Build and push in one step. BuildKit is used automatically by this action.
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Cache layers between runs to speed up rebuilds.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
