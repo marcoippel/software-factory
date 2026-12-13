@@ -20,11 +20,11 @@ new → intake → spec → spec_review → build → gate → review → ready
 
 ## Wat is getest
 
-- `tests/e2e.sh`: volledige flow met nep-adapters. Drie scenario's slagen: happy path tot draft-PR, falende checks, wijziging van een beschermd pad. Controleert ook dat er alleen `factory/*`-branches worden gepusht en dat PR's draft zijn.
+- `tests/e2e.py`: volledige flow met nep-adapters. Drie scenario's slagen: happy path tot draft-PR, falende checks, wijziging van een beschermd pad. Controleert ook dat er alleen `factory/*`-branches worden gepusht en dat PR's draft zijn.
 
 ## Wat nog niet is geverifieerd
 
-- **De Claude Code-adapter** (`adapters/harness/claude-code.sh`): de gebruikte opties (`-p`, `--permission-mode acceptEdits`, `--allowedTools`, prompt via stdin) zijn niet tegen de geïnstalleerde versie uitgeprobeerd.
+- **De Claude Code-adapter** (`adapters/harness/claude-code.py`): de gebruikte opties (`-p`, `--permission-mode acceptEdits`, `--allowedTools`, prompt via stdin) zijn niet tegen de geïnstalleerde versie uitgeprobeerd.
 - **Spec Kit headless:** de spec-writer-prompt beschrijft de Spec Kit-stappen, maar of die commando's in een niet-interactieve sessie bruikbaar zijn, is nog niet uitgezocht. De terugval is zelf spec/plan/tasks schrijven.
 - **De GitHub-adapter** is niet tegen een echte repo gedraaid.
 - **`${CLAUDE_PLUGIN_ROOT}` in skills** en de installatie via `/plugin marketplace add` zijn niet in een echte Claude Code-sessie geprobeerd. De structuur volgt de actuele plugin-documentatie.

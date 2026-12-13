@@ -1,5 +1,5 @@
 # factory.yaml - project configuration of the software factory.
-# Everything project- or customer-specific lives here and in factory/checks.sh.
+# Everything project- or customer-specific lives here and in factory/checks.py.
 schemaVersion: v1alpha1
 
 platform: {{platform}}        # adapter in factory/adapters/platform/ or the plugin: github | azure-devops (stub)

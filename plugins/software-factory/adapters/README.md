@@ -4,7 +4,8 @@ The orchestrator never talks to an AI tool or to GitHub directly. It calls an ad
 A customer with a different setup writes one adapter and changes one line in `factory/factory.yaml`.
 
 Lookup order: `<project>/factory/adapters/<kind>/<name>.*` first, then the plugin's own `adapters/`.
-Any language works, as long as the file is executable and has a shebang.
+Python (`.py`) is the portable choice and runs on Windows, Linux and macOS; the orchestrator starts it with its own interpreter.
+`.sh` files are run through `bash`; any other file must be executable.
 
 ## Harness adapter (`adapters/harness/<name>.*`)
 
@@ -24,7 +25,7 @@ does not exist afterwards, the job fails. stdout/stderr go to `factory/jobs/<id>
 
 ## Platform adapter (`adapters/platform/<name>.*`)
 
-Subcommands, run from the repository root. See `github.sh` for the reference implementation.
+Subcommands, run from the repository root. See `github.py` for the reference implementation.
 
 - `issues <label>` -> JSON `[{number,title,labels}]`
 - `issue <n>` -> JSON `{number,title,body,labels,author,state}`

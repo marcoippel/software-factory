@@ -8,22 +8,22 @@ issue → intake → spec (Spec Kit) → [jij keurt de spec goed] → build → 
 
 ## Installeren in een project
 
-Vereisten: Claude Code, `python3` met `pyyaml`, `git`, en voor het GitHub-platform een ingelogde `gh`.
+Vereisten (Windows, Linux en macOS; geen bash nodig): Claude Code, Python 3 (`python3`, of `py` op Windows) met `pyyaml`, `git`, en voor het GitHub-platform een ingelogde `gh`.
 
 ```
 /plugin marketplace add <jouw-org>/factory-marketplace      # of een lokaal pad tijdens ontwikkeling
 /plugin install software-factory@factory-marketplace
-/software-factory:init                                      # maakt factory/ aan, vult labels, begeleidt checks.sh
+/software-factory:init                                      # maakt factory/ aan, vult labels, begeleidt checks.py
 ```
 
-Daarna in het project: `factory/checks.sh` invullen (bouwen, testen, formatteren), `CLAUDE.md` laten uitleggen hoe het project draait, en `factory/` committen.
+Daarna in het project: `factory/checks.py` invullen (bouwen, testen, formatteren), `CLAUDE.md` laten uitleggen hoe het project draait, en `factory/` committen.
 
 ## Gebruiken
 
 1. Maak een issue en geef het label `factory`.
 2. Start `/software-factory:run` (of `python3 <plugin>/bin/factory run` in een terminal of CI).
 3. De factory plaatst de spec als comment. Akkoord? Geef het issue het label `factory:approved`.
-4. De factory bouwt, draait `checks.sh`, laat reviewers kijken en opent een **draft-PR**. Jij reviewt en merget.
+4. De factory bouwt, draait `checks.py`, laat reviewers kijken en opent een **draft-PR**. Jij reviewt en merget.
 5. Komt er een vraag (`factory:needs-info`)? Beantwoord die en voeg `factory:answered` toe.
 
 `python3 <plugin>/bin/factory status` toont alle jobs.
@@ -37,7 +37,7 @@ Daarna in het project: `factory/checks.sh` invullen (bouwen, testen, formatteren
 | Harness-adapter | `adapters/harness/` | Start één agent met één AI-tool (nu: Claude Code; Codex is een stub). |
 | Platform-adapter | `adapters/platform/` | Issues, labels, PR's (nu: GitHub; Azure DevOps is een stub). |
 | Profiel | `profiles/<naam>/` | Checks, checklists en beschermde paden per technologie (nu: `dotnet`). |
-| Projectconfig | `factory/factory.yaml`, `factory/checks.sh` | Alles wat per project of klant verschilt. |
+| Projectconfig | `factory/factory.yaml`, `factory/checks.py` | Alles wat per project of klant verschilt. |
 
 Een klant met een andere tool of ander platform? Zet een eigen adapter in `factory/adapters/<soort>/<naam>.<ext>` en wijzig één regel in `factory.yaml`. Zie `plugins/software-factory/adapters/README.md`.
 
@@ -66,7 +66,7 @@ Zet de repo op **privé** zolang er klantspecifieke dingen in komen. Wie de mark
 
 ## Testen
 
-`bash tests/e2e.sh` draait de hele flow met nep-adapters (zonder AI of GitHub): happy path, falende checks, wijziging van een beschermd pad.
+`python3 tests/e2e.py` draait de hele flow met nep-adapters (zonder AI of GitHub): happy path, falende checks, wijziging van een beschermd pad.
 
 ## Status
 

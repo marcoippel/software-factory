@@ -39,12 +39,9 @@ jobs:
               print("ok", f)
           EOF
 
-      - name: Shellcheck
-        run: shellcheck -S warning plugins/software-factory/adapters/*/*.sh plugins/software-factory/profiles/*/checks.sh tests/*.sh
-
       - name: End-to-end test (fake adapters)
         run: |
           git config --global user.email ci@example.invalid
           git config --global user.name ci
           git config --global init.defaultBranch main
-          bash tests/e2e.sh
+          python3 tests/e2e.py

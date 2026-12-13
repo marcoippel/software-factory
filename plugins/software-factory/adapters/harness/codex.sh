@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# Harness adapter: OpenAI Codex CLI. STUB - not implemented yet.
-# Implement the contract from adapters/README.md: read FACTORY_PROMPT_FILE, run the agent in
-# FACTORY_WORKDIR with FACTORY_MODEL, and make sure it writes FACTORY_OUT.
-# To be researched first: headless invocation, tool/permission restriction, model names.
-echo "harness adapter 'codex' is not implemented yet (see adapters/README.md)" >&2
-exit 2
