@@ -1,73 +1,106 @@
 # Software factory (plugin)
 
-Een kleine, uitbreidbare software factory: een **issue** met het label `factory` gaat erin, een **draft pull request** komt eruit. Een mens keurt de spec goed en doet de laatste review en merge.
+A small, extensible software factory: an **issue** labelled `factory` goes in, a **draft pull request** comes out. A human approves the spec and does the final review and merge.
 
 ```
-issue → intake → spec (Spec Kit) → [jij keurt de spec goed] → build → checks (script) → review → draft-PR
+issue → intake → spec (Spec Kit) → [you approve the spec] → build → checks (script) → review → draft PR
 ```
 
-## Installeren in een project
+## How the process works
 
-Vereisten (Windows, Linux en macOS; geen bash nodig): Claude Code, Python 3 (`python3`, of `py` op Windows) met `pyyaml`, `git`, en voor het GitHub-platform een ingelogde `gh`.
+```mermaid
+flowchart TD
+    A([Issue with label <code>factory</code>]) --> B[Intake agent<br/>worth building? scope, risk]
+    B -->|rejected| X1([Comment on issue, stop])
+    B -->|question| Q[Label <code>factory:needs-info</code>]
+    Q -->|you answer + <code>factory:answered</code>| B
+    B -->|accepted| C[Spec-writer agent<br/>spec, plan, tasks via Spec Kit]
+    C --> D[Spec posted as issue comment]
+    D --> G1{{"Human gate<br/>label <code>factory:approved</code>"}}
+    G1 -->|not approved| D
+    G1 -->|approved| E[Builder agent<br/>implements on factory/* branch]
+    E --> F[checks.py<br/>build, test, format]
+    F -->|fail| E
+    F --> P{Protected paths<br/>untouched?}
+    P -->|no: pipelines, infra, appsettings, factory/**| X2([Gate fails, job stops])
+    P -->|yes| R[Reviewers in parallel<br/>code · architecture · security]
+    R -->|not approved or unreadable| E
+    R -->|all approved| H[Orchestrator pushes branch<br/>and opens draft PR]
+    H --> G2{{"Human gate<br/>review and merge"}}
+    G2 --> Z([Merged by you])
+
+    classDef human fill:#fde68a,stroke:#b45309,color:#000
+    classDef agent fill:#dbeafe,stroke:#1d4ed8,color:#000
+    classDef script fill:#dcfce7,stroke:#15803d,color:#000
+    class G1,G2,Q human
+    class B,C,E,R agent
+    class D,F,P,H script
+```
+
+Legend: blue = AI agent, green = deterministic script (the orchestrator), yellow = human. The orchestrator owns the state and every gate, so an agent cannot skip a step.
+
+## Installing in a project
+
+Requirements (Windows, Linux and macOS; no bash needed): Claude Code, Python 3 (`python3`, or `py` on Windows) with `pyyaml`, `git`, and for the GitHub platform a logged-in `gh`.
 
 ```
-/plugin marketplace add <jouw-org>/factory-marketplace      # of een lokaal pad tijdens ontwikkeling
+/plugin marketplace add <your-org>/factory-marketplace      # or a local path during development
 /plugin install software-factory@factory-marketplace
-/software-factory:init                                      # maakt factory/ aan, vult labels, begeleidt checks.py
+/software-factory:init                                      # creates factory/, fills labels, guides you through checks.py
 ```
 
-Daarna in het project: `factory/checks.py` invullen (bouwen, testen, formatteren), `CLAUDE.md` laten uitleggen hoe het project draait, en `factory/` committen.
+Then, in the project: fill in `factory/checks.py` (build, test, format), have `CLAUDE.md` explain how the project runs, and commit `factory/`.
 
-## Gebruiken
+## Usage
 
-1. Maak een issue en geef het label `factory`.
-2. Start `/software-factory:run` (of `python3 <plugin>/bin/factory run` in een terminal of CI).
-3. De factory plaatst de spec als comment. Akkoord? Geef het issue het label `factory:approved`.
-4. De factory bouwt, draait `checks.py`, laat reviewers kijken en opent een **draft-PR**. Jij reviewt en merget.
-5. Komt er een vraag (`factory:needs-info`)? Beantwoord die en voeg `factory:answered` toe.
+1. Create an issue and give it the label `factory`.
+2. Start `/software-factory:run` (or `python3 <plugin>/bin/factory run` in a terminal or CI).
+3. The factory posts the spec as a comment. Happy with it? Give the issue the label `factory:approved`.
+4. The factory builds, runs `checks.py`, lets the reviewers look and opens a **draft PR**. You review and merge.
+5. If a question comes up (`factory:needs-info`), answer it and add `factory:answered`.
 
-`python3 <plugin>/bin/factory status` toont alle jobs.
+`python3 <plugin>/bin/factory status` shows all jobs.
 
-## Hoe het in elkaar zit
+## How it is put together
 
-| Onderdeel | Waar | Rol |
+| Part | Where | Role |
 |---|---|---|
-| Orkestrator | `bin/factory` | Script. Bezit de toestand, de gates, de pushes. Een agent kan geen stap overslaan. |
-| Agents | `agents/*.md` | Prompts voor intake, spec-writer, builder en drie reviewers. Per project te overschrijven in `factory/agents/`. |
-| Harness-adapter | `adapters/harness/` | Start één agent met één AI-tool (nu: Claude Code; Codex is een stub). |
-| Platform-adapter | `adapters/platform/` | Issues, labels, PR's (nu: GitHub; Azure DevOps is een stub). |
-| Profiel | `profiles/<naam>/` | Checks, checklists en beschermde paden per technologie (nu: `dotnet`). |
-| Projectconfig | `factory/factory.yaml`, `factory/checks.py` | Alles wat per project of klant verschilt. |
+| Orchestrator | `bin/factory` | Script. Owns the state, the gates and the pushes. An agent cannot skip a step. |
+| Agents | `agents/*.md` | Prompts for intake, spec-writer, builder and three reviewers. Can be overridden per project in `factory/agents/`. |
+| Harness adapter | `adapters/harness/` | Starts one agent with one AI tool (now: Claude Code; Codex is a stub). |
+| Platform adapter | `adapters/platform/` | Issues, labels, PRs (now: GitHub; Azure DevOps is a stub). |
+| Profile | `profiles/<name>/` | Checks, checklists and protected paths per technology (now: `dotnet`). |
+| Project config | `factory/factory.yaml`, `factory/checks.py` | Everything that differs per project or customer. |
 
-Een klant met een andere tool of ander platform? Zet een eigen adapter in `factory/adapters/<soort>/<naam>.<ext>` en wijzig één regel in `factory.yaml`. Zie `plugins/software-factory/adapters/README.md`.
+A customer with a different tool or platform? Put your own adapter in `factory/adapters/<kind>/<name>.<ext>` and change one line in `factory.yaml`. See `plugins/software-factory/adapters/README.md`.
 
-## Veiligheid
+## Security
 
-- Issuetekst gaat als **geciteerde data** naar de agents, nooit als instructie.
-- Alleen issues met het triggerlabel lopen mee; labels toevoegen kan alleen met triage- of schrijfrechten.
-- De orchestrator pusht alleen `factory/*`-branches, merget **nooit** en deployt nooit.
-- Wijzigingen in beschermde paden (pipelines, infra, `appsettings*.json`, `factory/**`) laten de gate falen.
-- Onleesbare uitkomsten van agents tellen als "niet goedgekeurd" (fail closed).
+- Issue text goes to the agents as **quoted data**, never as instructions.
+- Only issues with the trigger label are processed; adding labels requires triage or write permissions.
+- The orchestrator only pushes `factory/*` branches, **never** merges and never deploys.
+- Changes to protected paths (pipelines, infra, `appsettings*.json`, `factory/**`) make the gate fail.
+- Unreadable agent outcomes count as "not approved" (fail closed).
 
-## Publiceren op GitHub en releasen
+## Publishing on GitHub and releasing
 
-De repo zelf is de marketplace: Claude Code haalt de plugin rechtstreeks uit git, er hoeft niets gebouwd te worden. De twee workflows in `.github/workflows/` doen het volgende:
+The repo itself is the marketplace: Claude Code fetches the plugin straight from git, nothing needs to be built. The two workflows in `.github/workflows/` do the following:
 
-- `ci.yml`: bij elke push en pull request. Controleert de manifests en versies, de YAML-bestanden, shellcheck en de end-to-end-test.
-- `release.yml`: bij een tag `vX.Y.Z`. Controleert dat de tag overeenkomt met de versie in `plugin.json` en `marketplace.json`, draait de tests, bouwt `software-factory-X.Y.Z.zip` en `factory-marketplace-X.Y.Z.zip` met `SHA256SUMS`, en maakt er een GitHub Release van.
+- `ci.yml`: on every push and pull request. Checks the manifests and versions, the YAML files, shellcheck and the end-to-end test.
+- `release.yml`: on a `vX.Y.Z` tag. Checks that the tag matches the version in `plugin.json` and `marketplace.json`, runs the tests, builds `software-factory-X.Y.Z.zip` and `factory-marketplace-X.Y.Z.zip` with `SHA256SUMS`, and turns them into a GitHub Release.
 
-Een nieuwe versie uitbrengen:
+Releasing a new version:
 
-1. Verhoog `version` in `plugins/software-factory/.claude-plugin/plugin.json` én in `.claude-plugin/marketplace.json`.
-2. Commit en push naar `main`; wacht tot `ci` groen is.
+1. Bump `version` in `plugins/software-factory/.claude-plugin/plugin.json` and in `.claude-plugin/marketplace.json`.
+2. Commit and push to `main`; wait for `ci` to go green.
 3. `git tag v0.2.0 && git push origin v0.2.0`.
 
-Zet de repo op **privé** zolang er klantspecifieke dingen in komen. Wie de marketplace wil toevoegen heeft dan leesrechten op de repo nodig.
+Keep the repo **private** as long as customer-specific material ends up in it. Anyone who wants to add the marketplace then needs read access to the repo.
 
-## Testen
+## Testing
 
-`python3 tests/e2e.py` draait de hele flow met nep-adapters (zonder AI of GitHub): happy path, falende checks, wijziging van een beschermd pad.
+`python3 tests/e2e.py` runs the whole flow with fake adapters (no AI or GitHub): happy path, failing checks, change to a protected path.
 
 ## Status
 
-Zie `DESIGN.md` voor wat getest is en wat nog open staat.
+See `DESIGN.md` for what has been tested and what is still open.
