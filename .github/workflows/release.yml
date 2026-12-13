@@ -1,3 +1,4 @@
+# release: turns a version tag into a GitHub Release with downloadable zips.
 name: release
 
 # Push a tag like v0.1.0 (matching the version in plugin.json and marketplace.json)
@@ -6,6 +7,7 @@ on:
   push:
     tags: ["v*"]
 
+# Writing is needed here (unlike in ci.yml) because this job creates the release.
 permissions:
   contents: write
 
@@ -22,9 +24,11 @@ jobs:
       - name: Install dependencies
         run: pip install pyyaml
 
+      # Stop early if the tag (v0.2.1) and the version inside the manifests (0.2.1) do not match.
       - name: Tag must match the plugin version
         run: python3 scripts/check_versions.py
 
+      # Never release code that does not pass the end-to-end test.
       - name: Tests
         run: |
           git config --global user.email ci@example.invalid
@@ -32,15 +36,18 @@ jobs:
           git config --global init.defaultBranch main
           python3 tests/e2e.py
 
+      # Two zips: the plugin alone, and the whole marketplace repo. Then a SHA256SUMS file, so
+      # people can check that a download was not damaged or tampered with.
       - name: Build packages
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${GITHUB_REF_NAME#v}"   # v0.2.1 -> 0.2.1
           mkdir dist
           (cd plugins && zip -qr "../dist/software-factory-${VERSION}.zip" software-factory -x '*.pyc' -x '*__pycache__*')
           zip -qr "dist/factory-marketplace-${VERSION}.zip" . -x '.git/*' -x 'dist/*' -x '*.pyc' -x '*__pycache__*'
           (cd dist && sha256sum ./*.zip > SHA256SUMS)
           cat dist/SHA256SUMS
 
+      # Publish everything in dist/ as a release; GitHub writes the release notes from the commits.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}

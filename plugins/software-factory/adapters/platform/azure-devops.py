@@ -6,5 +6,6 @@ Implement the same subcommands as github.py using `az boards` / `az repos pr`
 """
 import sys
 
+# Fail loudly instead of pretending to work: a non-zero exit makes the orchestrator stop with an error.
 print("platform adapter 'azure-devops' is not implemented yet (see adapters/README.md)", file=sys.stderr)
 sys.exit(2)

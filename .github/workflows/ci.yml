@@ -1,3 +1,5 @@
+# ci: the safety net. It runs on every push to main and on every pull request,
+# so a broken change is noticed before it can be released.
 name: ci
 
 on:
@@ -5,6 +7,7 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token: CI only needs to look at the code, never to change anything.
 permissions:
   contents: read
 
@@ -12,21 +15,26 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # Get the code of this commit.
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # The orchestrator reads factory.yaml, so it needs PyYAML.
       - name: Install dependencies
         run: pip install pyyaml
 
+      # The JSON manifests must be valid, and plugin.json and marketplace.json must agree on the version.
       - name: Validate manifests and versions
         run: |
           jq . .claude-plugin/marketplace.json > /dev/null
           jq . plugins/software-factory/.claude-plugin/plugin.json > /dev/null
           python3 scripts/check_versions.py
 
+      # Every *.yaml in the plugin must parse. The template contains {{placeholders}} that are
+      # not valid YAML yet, so we replace them with dummy values before parsing.
       - name: Validate YAML files
         run: |
           python3 - <<'EOF'
@@ -39,6 +47,8 @@ jobs:
               print("ok", f)
           EOF
 
+      # Runs the whole factory flow with fake adapters (no AI, no GitHub). The factory makes git
+      # commits, and git refuses to commit without an identity, so we give it a dummy one first.
       - name: End-to-end test (fake adapters)
         run: |
           git config --global user.email ci@example.invalid

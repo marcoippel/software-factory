@@ -7,5 +7,7 @@ To be researched first: headless invocation, tool/permission restriction, model 
 """
 import sys
 
+# Fail loudly instead of pretending to work: exit code 2 tells the orchestrator the agent never ran,
+# so the job is parked as "failed" rather than silently producing nothing.
 print("harness adapter 'codex' is not implemented yet (see adapters/README.md)", file=sys.stderr)
 sys.exit(2)

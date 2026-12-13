@@ -1,31 +1,38 @@
 # factory.yaml - project configuration of the software factory.
 # Everything project- or customer-specific lives here and in factory/checks.py.
-schemaVersion: v1alpha1
+#
+# This file is created by `factory init` from a template. The placeholders were filled in
+# for you. Only what you write here changes; anything you leave out falls back to the built-in
+# defaults of the orchestrator (see DEFAULTS in bin/factory).
+schemaVersion: v1alpha1   # version of this file format
 
 platform: {{platform}}        # adapter in factory/adapters/platform/ or the plugin: github | azure-devops (stub)
 harness: {{harness}}          # adapter in factory/adapters/harness/ or the plugin: claude-code | codex (stub)
-profile: {{profile}}
-base_branch: main
+profile: {{profile}}          # technology profile in the plugin: checks, checklists, protected paths
+base_branch: main             # branch the factory branches from and opens pull requests against
 rounds: 3                     # max build rounds per job before a human is called in
 
 gates:
   spec_signoff: always        # always | high_risk. Keep "always" for customer work.
 
 # Labels. Only people with triage/write access can add them: that is your access control.
+# Those marked (you) are set by a person, those marked (factory) by the orchestrator.
 labels:
-  trigger: factory
-  approved: "factory:approved"
-  answered: "factory:answered"
-  spec_review: "factory:spec-review"
-  needs_info: "factory:needs-info"
-  needs_human: "factory:needs-human"
-  ready: "factory:ready-for-review"
+  trigger: factory                      # (you) "please process this issue"
+  approved: "factory:approved"          # (you) "the spec is OK, go and build"
+  answered: "factory:answered"          # (you) "I answered the factory's question"
+  spec_review: "factory:spec-review"    # (factory) waiting for your approval of the spec
+  needs_info: "factory:needs-info"      # (factory) it has a question for you
+  needs_human: "factory:needs-human"    # (factory) it is stuck and needs a person
+  ready: "factory:ready-for-review"     # (factory) the draft PR is ready for your review
 
 # The builder may never change these (a change fails the gate). factory/** is always protected.
 protected_paths:
 {{protected_paths}}
 
 # Which reviewers run. "always" runs on every job.
+# high_risk is added when intake rates the issue high risk. surfaces adds reviewers for the
+# parts of the system intake says the issue touches (security, database, api).
 reviewers:
   always: [code]
   high_risk: [security, architecture]
@@ -35,6 +42,8 @@ reviewers:
     api: [architecture]
 
 # Model names are harness-specific. Tools use the harness' own syntax.
+# Tools are the fence around each agent: intake and reviewers cannot edit code, only the
+# spec-writer and builder can. Reviewers may run read-only git commands (diff, log, show).
 agents:
   intake:                { model: sonnet, tools: "Read,Grep,Glob,Write" }
   spec-writer:           { model: opus,   tools: "Read,Grep,Glob,Edit,Write,Bash" }
@@ -43,6 +52,7 @@ agents:
   reviewer-security:     { model: opus,   tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
   reviewer-architecture: { model: sonnet, tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
 
+# Time limits. A step that takes longer is stopped and the job is parked as failed.
 timeouts:
-  agent_minutes: 45
-  checks_minutes: 30
+  agent_minutes: 45           # one agent run
+  checks_minutes: 30          # one run of factory/checks.py

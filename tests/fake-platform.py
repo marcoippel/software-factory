@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""Fake platform adapter for tests: a JSON file instead of GitHub."""
+"""Fake platform adapter for tests: a JSON file instead of GitHub.
+
+It speaks the same subcommands as adapters/platform/github.py, but keeps all
+issues, comments and pull requests in one JSON file. The path of that file
+comes from the FAKE_DB environment variable. The test can read the file
+afterwards to check what the orchestrator did (for example: are all PRs drafts?).
+"""
 import json, os, sys
 
 path = os.environ["FAKE_DB"]
-db = json.load(open(path))
-cmd, a = sys.argv[1], sys.argv[2:]
+db = json.load(open(path))  # {"issues": {...}, "comments": [...], "prs": [...]}
+cmd, a = sys.argv[1], sys.argv[2:]  # subcommand and its arguments
 
 
 def save():
+    """Write the changed 'database' back to disk (every changing command calls this)."""
     json.dump(db, open(path, "w"))
 
 
 if cmd == "issues":
+    # Open issues that carry the label in a[0], shaped like `gh issue list --json` output.
     print(json.dumps([{"number": i["number"], "title": i["title"], "labels": [{"name": l} for l in i["labels"]]}
                       for i in db["issues"].values() if a[0] in i["labels"] and i["state"] == "open"]))
 elif cmd == "issue":
+    # One issue; labels are turned into {"name": ...} objects, like gh does.
     i = dict(db["issues"][a[0]])
     i["labels"] = [{"name": l} for l in i["labels"]]
     print(json.dumps(i))
 elif cmd == "comment":
-    db["comments"].append({"issue": a[0], "text": open(a[1]).read()}); save()
+    # a[0] = issue number, a[1] = file with the comment text.
+    db["comments"].append({"issue": a[0], "text": open(a[1]).read()})
+    save()
 elif cmd == "label":
+    # a[0] = issue number, a[1] = add|remove, a[2] = label name. Adding twice or removing a missing label is fine.
     labels = db["issues"][a[0]]["labels"]
     if a[1] == "add" and a[2] not in labels:
         labels.append(a[2])
@@ -28,9 +40,11 @@ elif cmd == "label":
         labels.remove(a[2])
     save()
 elif cmd == "pr-create":
-    db["prs"].append({"head": a[0], "base": a[1], "title": a[2], "draft": True}); save()
+    # a = branch, base, title, body-file. The fake PR is always a draft, and its URL is printed like gh does.
+    db["prs"].append({"head": a[0], "base": a[1], "title": a[2], "draft": True})
+    save()
     print(f"https://example.test/pr/{len(db['prs'])}")
 elif cmd in ("pr-comment", "ensure-labels"):
-    pass
+    pass  # nothing to remember; the tests do not look at these
 else:
-    sys.exit(64)
+    sys.exit(64)  # unknown subcommand, same code as the real adapter

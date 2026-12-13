@@ -21,7 +21,7 @@ new → intake → spec → spec_review → build → gate → review → ready
 ## What has been tested
 
 - `tests/e2e.py`: full flow with fake adapters. Three scenarios pass: happy path to draft PR, failing checks, change to a protected path. It also verifies that only `factory/*` branches are pushed and that PRs are drafts.
-- **Real-world run on the VisKalender project** (with an MCP server implemented there):
+- **Real-world run on a separate project** (one that implements an MCP server):
   - **The GitHub adapter** worked against a real repo.
   - **Installation** via `/plugin marketplace add` and `${CLAUDE_PLUGIN_ROOT}` in skills worked in a real Claude Code session.
   - **`factory init`** ran end to end against a real platform.

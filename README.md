@@ -86,7 +86,7 @@ A customer with a different tool or platform? Put your own adapter in `factory/a
 
 The repo itself is the marketplace: Claude Code fetches the plugin straight from git, nothing needs to be built. The two workflows in `.github/workflows/` do the following:
 
-- `ci.yml`: on every push and pull request. Checks the manifests and versions, the YAML files, shellcheck and the end-to-end test.
+- `ci.yml`: on every push and pull request. Checks the manifests and versions, the YAML files and runs the end-to-end test.
 - `release.yml`: on a `vX.Y.Z` tag. Checks that the tag matches the version in `plugin.json` and `marketplace.json`, runs the tests, builds `software-factory-X.Y.Z.zip` and `factory-marketplace-X.Y.Z.zip` with `SHA256SUMS`, and turns them into a GitHub Release.
 
 Releasing a new version:
@@ -95,7 +95,7 @@ Releasing a new version:
 2. Commit and push to `main`; wait for `ci` to go green.
 3. `git tag v0.2.0 && git push origin v0.2.0`.
 
-Keep the repo **private** as long as customer-specific material ends up in it. Anyone who wants to add the marketplace then needs read access to the repo.
+This repo is public, so anyone can add the marketplace. Keep customer-specific material (agent prompts, checklists, `factory/` of a customer project) in the customer's own repository, never here.
 
 ## Testing
 
