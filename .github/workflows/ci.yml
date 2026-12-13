@@ -30,9 +30,12 @@ jobs:
       - name: Validate YAML files
         run: |
           python3 - <<'EOF'
-          import glob, yaml
+          import glob, re, yaml
           for f in glob.glob("plugins/**/*.yaml", recursive=True):
-              yaml.safe_load(open(f).read().replace("{{", "x").replace("}}", "x"))
+              text = open(f).read()
+              # a placeholder on its own line stands for a list; elsewhere a scalar
+              text = re.sub(r"(?m)^\{\{\w+\}\}$", "  - x", text)
+              yaml.safe_load(re.sub(r"\{\{\w+\}\}", "x", text))
               print("ok", f)
           EOF
 
