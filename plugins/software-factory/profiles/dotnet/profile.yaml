@@ -1,0 +1,13 @@
+name: dotnet
+description: .NET / C# solutions, typically deployed to Azure.
+protected_paths:
+  - ".github/workflows/*"
+  - "azure-pipelines*.yml"
+  - ".azuredevops/*"
+  - "**/*.bicep"
+  - "**/*.tf"
+  - "**/Dockerfile"
+  - "k8s/*"
+  - "helm/*"
+  - "**/appsettings*.json"
+  - "**/launchSettings.json"

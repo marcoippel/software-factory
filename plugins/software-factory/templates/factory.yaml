@@ -1,0 +1,48 @@
+# factory.yaml - project configuration of the software factory.
+# Everything project- or customer-specific lives here and in factory/checks.sh.
+schemaVersion: v1alpha1
+
+platform: {{platform}}        # adapter in factory/adapters/platform/ or the plugin: github | azure-devops (stub)
+harness: {{harness}}          # adapter in factory/adapters/harness/ or the plugin: claude-code | codex (stub)
+profile: {{profile}}
+base_branch: main
+rounds: 3                     # max build rounds per job before a human is called in
+
+gates:
+  spec_signoff: always        # always | high_risk. Keep "always" for customer work.
+
+# Labels. Only people with triage/write access can add them: that is your access control.
+labels:
+  trigger: factory
+  approved: "factory:approved"
+  answered: "factory:answered"
+  spec_review: "factory:spec-review"
+  needs_info: "factory:needs-info"
+  needs_human: "factory:needs-human"
+  ready: "factory:ready-for-review"
+
+# The builder may never change these (a change fails the gate). factory/** is always protected.
+protected_paths:
+{{protected_paths}}
+
+# Which reviewers run. "always" runs on every job.
+reviewers:
+  always: [code]
+  high_risk: [security, architecture]
+  surfaces:
+    security: [security]
+    database: [architecture]
+    api: [architecture]
+
+# Model names are harness-specific. Tools use the harness' own syntax.
+agents:
+  intake:                { model: sonnet, tools: "Read,Grep,Glob,Write" }
+  spec-writer:           { model: opus,   tools: "Read,Grep,Glob,Edit,Write,Bash" }
+  builder:               { model: opus,   tools: "Read,Grep,Glob,Edit,Write,Bash" }
+  reviewer-code:         { model: sonnet, tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
+  reviewer-security:     { model: opus,   tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
+  reviewer-architecture: { model: sonnet, tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
+
+timeouts:
+  agent_minutes: 45
+  checks_minutes: 30
