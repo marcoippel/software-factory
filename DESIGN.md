@@ -1,49 +1,51 @@
-# Ontwerp en open punten
+# Design and open items
 
-## Uitgangspunten
+## Principles
 
-1. **Harde regels in een script, oordelen bij agents.** De toestandsmachine in `bin/factory` kent alleen legale overgangen. Agents schrijven een resultaatbestand; het script beslist wat er daarna gebeurt.
-2. **Alles wat verschilt per klant zit achter een adapter of in config.** AI-tool, platform en technologie zijn los van elkaar te wisselen.
-3. **Faal gesloten.** Onleesbare intake-uitkomst telt als hoog risico, een onleesbaar review-oordeel als "wijzigingen nodig", een crash parkeert de job als `failed`.
-4. **Mens op de belangrijke punten.** Spec-goedkeuring vooraf (standaard altijd), review en merge achteraf. Er is geen auto-merge.
+1. **Hard rules in a script, judgement in agents.** The state machine in `bin/factory` only knows legal transitions. Agents write a result file; the script decides what happens next.
+2. **Everything that differs per customer sits behind an adapter or in config.** AI tool, platform and technology can be swapped independently.
+3. **Fail closed.** An unreadable intake outcome counts as high risk, an unreadable review verdict as "changes needed", a crash parks the job as `failed`.
+4. **Human at the important points.** Spec approval up front (always by default), review and merge afterwards. There is no auto-merge.
 
-## Toestanden
+## States
 
 ```
 new → intake → spec → spec_review → build → gate → review → ready
-        │ ↘ needs_info (wacht op auteur)     ↑      │       │
-        └→ rejected                          └──────┴───────┘  (max `rounds` keer terug naar build)
-                                 na de laatste ronde → needs_human
+        │ ↘ needs_info (waiting for author)  ↑      │       │
+        └→ rejected                          └──────┴───────┘  (back to build at most `rounds` times)
+                                 after the last round → needs_human
 ```
 
-`failed` is vanuit elke levende toestand bereikbaar. `ready`, `needs_human`, `rejected` en `failed` zijn eindtoestanden.
+`failed` is reachable from every live state. `ready`, `needs_human`, `rejected` and `failed` are final states.
 
-## Wat is getest
+## What has been tested
 
-- `tests/e2e.py`: volledige flow met nep-adapters. Drie scenario's slagen: happy path tot draft-PR, falende checks, wijziging van een beschermd pad. Controleert ook dat er alleen `factory/*`-branches worden gepusht en dat PR's draft zijn.
+- `tests/e2e.py`: full flow with fake adapters. Three scenarios pass: happy path to draft PR, failing checks, change to a protected path. It also verifies that only `factory/*` branches are pushed and that PRs are drafts.
+- **Real-world run on the VisKalender project** (with an MCP server implemented there):
+  - **The GitHub adapter** worked against a real repo.
+  - **Installation** via `/plugin marketplace add` and `${CLAUDE_PLUGIN_ROOT}` in skills worked in a real Claude Code session.
+  - **`factory init`** ran end to end against a real platform.
+  - **Spec Kit headless:** it did not work non-interactively, so the spec-writer used the fallback of writing spec/plan/tasks directly.
 
-## Wat nog niet is geverifieerd
+## What has not been verified yet
 
-- **De Claude Code-adapter** (`adapters/harness/claude-code.py`): de gebruikte opties (`-p`, `--permission-mode acceptEdits`, `--allowedTools`, prompt via stdin) zijn niet tegen de geïnstalleerde versie uitgeprobeerd.
-- **Spec Kit headless:** de spec-writer-prompt beschrijft de Spec Kit-stappen, maar of die commando's in een niet-interactieve sessie bruikbaar zijn, is nog niet uitgezocht. De terugval is zelf spec/plan/tasks schrijven.
-- **De GitHub-adapter** is niet tegen een echte repo gedraaid.
-- **`${CLAUDE_PLUGIN_ROOT}` in skills** en de installatie via `/plugin marketplace add` zijn niet in een echte Claude Code-sessie geprobeerd. De structuur volgt de actuele plugin-documentatie.
-- **`factory init`** is niet end-to-end getest met een echt platform.
+- **The Claude Code adapter** (`adapters/harness/claude-code.py`): the options used (`-p`, `--permission-mode acceptEdits`, `--allowedTools`, prompt via stdin) have not been explicitly verified against the installed version.
+- **Spec Kit headless:** the spec-writer prompt still describes the Spec Kit steps, which did not work in a non-interactive session. The prompt should make the direct-writing fallback the default.
 
-## Bewust nog niet gebouwd
+## Deliberately not built yet
 
-- Meerdere jobs tegelijk (nu sequentieel, `concurrency: 1`).
-- Dashboard, scorers en benchmarks.
-- Adapters voor Codex en Azure DevOps (stubs met de interface).
-- Opnieuw laten bewerken van een spec op basis van commentaar (nu: label verwijderen en opnieuw starten).
-- Een tweede profiel naast `dotnet`.
+- Multiple jobs at the same time (currently sequential, `concurrency: 1`).
+- Dashboard, scorers and benchmarks.
+- Adapters for Codex and Azure DevOps (stubs with the interface).
+- Re-editing a spec based on comments (now: remove the label and start again).
+- A second profile besides `dotnet`.
 
-## Relatie met andere factories
+## Relation to other factories
 
-- **ZazenCodes v2** (GPLv3): inspiratie voor de issue-gedreven loop, intake, de gate als script en escalatie. Er is **geen code overgenomen**.
-- **Open Factory Spec** (MIT): inspiratie voor `factory.yaml`, stages met gates, scheiding van flow en runtime, en het idee van scorers en benchmarks. `factory.yaml` is hier **geïnspireerd op** die spec maar niet ertegen gevalideerd; een mapping of export naar het officiële formaat is een vervolgstap.
-- **Spec Kit** zit in de spec-stap.
+- **ZazenCodes v2** (GPLv3): inspiration for the issue-driven loop, intake, the gate as a script, and escalation. **No code was copied.**
+- **Open Factory Spec** (MIT): inspiration for `factory.yaml`, stages with gates, separation of flow and runtime, and the idea of scorers and benchmarks. `factory.yaml` here is **inspired by** that spec but not validated against it; a mapping or export to the official format is a follow-up step.
+- **Spec Kit** is used in the spec step.
 
-## Licentie
+## License
 
-Nog te kiezen. Er is bewust geen LICENSE-bestand toegevoegd.
+To be chosen. A LICENSE file has deliberately not been added.
