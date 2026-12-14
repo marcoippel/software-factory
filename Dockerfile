@@ -69,6 +69,10 @@ COPY --from=gh-downloader /usr/local/bin/gh /usr/local/bin/gh
 # so placing everything under /app/plugins/software-factory/ is enough.
 COPY plugins/software-factory /app/plugins/software-factory
 
+# Copy the webhook receiver. It runs as a separate Deployment (not the CronJob)
+# and listens for GitHub webhook events to trigger factory Jobs on demand.
+COPY webhook_receiver.py /app/webhook_receiver.py
+
 # Give git a safe directory config so it doesn't refuse to run in a mounted repo.
 # This is needed because the job clones target repos into /workspace at runtime.
 RUN git config --global --add safe.directory '*'
