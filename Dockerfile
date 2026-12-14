@@ -9,8 +9,16 @@
 #   - plugin files       : copied into /app/plugins/software-factory/
 #
 # The container is meant to be run as a one-shot Job or CronJob in Kubernetes.
-# Credentials (ANTHROPIC_AUTH_TOKEN, GH_TOKEN) are injected as env vars from
-# a Kubernetes Secret at runtime — never baked into the image.
+# Credentials are injected as env vars from a Kubernetes Secret at runtime —
+# never baked into the image. Two are needed:
+#   - GH_TOKEN : lets `gh` talk to GitHub (issues, branches, pull requests).
+#   - Claude   : lets the `claude` CLI log in. Set ONE of these two:
+#       CLAUDE_CODE_OAUTH_TOKEN  a long-lived token from your Claude
+#                                subscription. Create it with
+#                                `claude setup-token`. Runs use up your
+#                                subscription limit.
+#       ANTHROPIC_API_KEY        a pay-per-use API key. If both are set, the
+#                                CLI may pick the API key, so set only one.
 
 # ── Stage 1: download the gh CLI binary ───────────────────────────────────────
 # We pull gh from the official release, so we don't depend on the apt mirror
