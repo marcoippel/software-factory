@@ -6,6 +6,9 @@
 #   - gh CLI             : the GitHub adapter (adapters/platform/github.py) calls `gh`
 #   - Node.js + claude   : the harness adapter (adapters/harness/claude-code.py)
 #                          spawns the `claude` CLI as a subprocess
+#   - .NET SDK           : the dotnet profile checks (profiles/dotnet/checks.py)
+#                          run `dotnet restore/build/test/format` inside this
+#                          container. Without the SDK those checks fail.
 #   - plugin files       : copied into /app/plugins/software-factory/
 #
 # The container is meant to be run as a one-shot Job or CronJob in Kubernetes.
@@ -41,7 +44,28 @@ RUN curl -fsSL \
     && chmod +x /usr/local/bin/gh
 
 
-# ── Stage 2: final image ───────────────────────────────────────────────────────
+# ── Stage 2: download the .NET SDK ────────────────────────────────────────────
+# Debian 12 has no .NET SDK package in its normal repositories, and Microsoft
+# does not publish a Debian 12 SDK image for .NET 10. So we use Microsoft's own
+# install script. It downloads the portable SDK for a "channel" and unpacks it.
+# As with gh, a separate stage keeps curl out of the final image.
+#
+# DOTNET_CHANNEL is the SDK line to install (the latest patch of that line).
+# Change it when your solutions move to a newer .NET.
+FROM debian:bookworm-slim AS dotnet-downloader
+
+ARG DOTNET_CHANNEL=10.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
+    && bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir /usr/share/dotnet
+
+
+# ── Stage 3: final image ───────────────────────────────────────────────────────
 FROM debian:bookworm-slim
 
 # Install system packages:
@@ -51,6 +75,9 @@ FROM debian:bookworm-slim
 #   python3  - orchestrator runtime
 #   pip      - to install pyyaml (the only Python dependency)
 #   ca-certificates - needed for HTTPS calls by gh, npm and claude
+#   libicu72, libssl3, zlib1g, libstdc++6
+#                    - libraries the .NET SDK needs at runtime. We copy the SDK
+#                      files in below, but not the libraries it depends on.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
         nodejs \
@@ -58,7 +85,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 \
         python3-pip \
         ca-certificates \
+        libicu72 \
+        libssl3 \
+        zlib1g \
+        libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
+
+# Copy the .NET SDK from stage 2 and put `dotnet` on the PATH with a symlink.
+COPY --from=dotnet-downloader /usr/share/dotnet /usr/share/dotnet
+RUN ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet
+
+# Quiet .NET down for unattended runs:
+#   - no telemetry sent to Microsoft
+#   - no welcome banner or "first run" setup, which would slow every job
+#   - invariant globalization is NOT set, so culture-sensitive tests behave as
+#     they do on a developer machine (libicu72 above makes that possible)
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1 \
+    DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 
 # Install pyyaml. The --break-system-packages flag is required on Debian 12+,
 # which marks the system Python as "externally managed" to prevent pip from
