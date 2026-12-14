@@ -1,0 +1,83 @@
+# Dockerfile for the software-factory runner.
+#
+# What goes in this image (and why):
+#   - python3 + pyyaml   : the orchestrator (bin/factory) is a Python script
+#   - git                : the factory creates branches and commits per job
+#   - gh CLI             : the GitHub adapter (adapters/platform/github.py) calls `gh`
+#   - Node.js + claude   : the harness adapter (adapters/harness/claude-code.py)
+#                          spawns the `claude` CLI as a subprocess
+#   - plugin files       : copied into /app/plugins/software-factory/
+#
+# The container is meant to be run as a one-shot Job or CronJob in Kubernetes.
+# Credentials (ANTHROPIC_AUTH_TOKEN, GH_TOKEN) are injected as env vars from
+# a Kubernetes Secret at runtime — never baked into the image.
+
+# ── Stage 1: download the gh CLI binary ───────────────────────────────────────
+# We pull gh from the official release, so we don't depend on the apt mirror
+# being up-to-date. Using a separate stage keeps the final image small.
+FROM debian:bookworm-slim AS gh-downloader
+
+ARG GH_VERSION=2.72.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Download the gh CLI tarball and extract just the binary.
+RUN curl -fsSL \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+        -o /tmp/gh.tar.gz \
+    && tar -xzf /tmp/gh.tar.gz -C /tmp \
+    && mv "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh \
+    && chmod +x /usr/local/bin/gh
+
+
+# ── Stage 2: final image ───────────────────────────────────────────────────────
+FROM debian:bookworm-slim
+
+# Install system packages:
+#   git      - for branch/commit operations in job worktrees
+#   nodejs   - runtime for the `claude` npm package
+#   npm      - package manager used to install claude
+#   python3  - orchestrator runtime
+#   pip      - to install pyyaml (the only Python dependency)
+#   ca-certificates - needed for HTTPS calls by gh, npm and claude
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+        nodejs \
+        npm \
+        python3 \
+        python3-pip \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install pyyaml. The --break-system-packages flag is required on Debian 12+,
+# which marks the system Python as "externally managed" to prevent pip from
+# touching packages owned by apt.
+RUN pip3 install --no-cache-dir --break-system-packages pyyaml
+
+# Install the Claude Code CLI globally. This provides the `claude` command that
+# the harness adapter (adapters/harness/claude-code.py) calls for every agent run.
+RUN npm install -g @anthropic-ai/claude-code
+
+# Copy the gh binary from the downloader stage.
+COPY --from=gh-downloader /usr/local/bin/gh /usr/local/bin/gh
+
+# Copy the plugin files into the image.
+# The orchestrator looks for itself at CLAUDE_PLUGIN_ROOT or relative to bin/factory,
+# so placing everything under /app/plugins/software-factory/ is enough.
+COPY plugins/software-factory /app/plugins/software-factory
+
+# Give git a safe directory config so it doesn't refuse to run in a mounted repo.
+# This is needed because the job clones target repos into /workspace at runtime.
+RUN git config --global --add safe.directory '*'
+
+# The factory creates worktrees and branches inside the target repo. It does not
+# need a persistent home directory, but git and gh do need a writable one.
+WORKDIR /workspace
+
+# Default command: run the factory against all open factory-labelled issues.
+# The TARGET_REPO env var (set in the CronJob manifest) tells the platform adapter
+# which GitHub repo to watch.
+CMD ["python3", "/app/plugins/software-factory/bin/factory", "run"]
