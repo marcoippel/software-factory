@@ -6,8 +6,11 @@
 #
 # The image is published to: ghcr.io/marcoippel/software-factory
 # Tags:
-#   :latest   -> always points to the most recent push on main
-#   :v1.2.3   -> pinned to a release tag
+#   :42       -> the build number of the workflow run (github.run_number).
+#                Every run gets a new number, so every image has its own
+#                tag. We no longer use :latest, because it moves around and
+#                you cannot tell which build you are running.
+#   :1.2.3    -> pinned to a release tag (only on v* tags)
 name: docker
 
 on:
@@ -36,15 +39,18 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Determine which tags to apply to the image.
-      #   - main branch  -> :latest
-      #   - v* tag       -> :v1.2.3  and  :latest
+      #   - every run    -> :<build number>, for example :42
+      #   - v* tag       -> also :1.2.3
+      # github.run_number counts up by one for each run of this workflow.
+      # A re-run of the same run keeps its number, so it overwrites that tag
+      # with an identical build of the same commit.
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/marcoippel/software-factory
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ github.run_number }}
             type=semver,pattern={{version}}
 
       # Build and push in one step. BuildKit is used automatically by this action.
