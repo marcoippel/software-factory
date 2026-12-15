@@ -1,0 +1,87 @@
+#!/bin/sh
+# factory-entrypoint - get the target repo ready on the PVC, then run the factory.
+#
+# What is this for?
+#   The factory must run inside a git checkout of the target repo. In
+#   Kubernetes that checkout lives on a PVC (a disk that survives between pods),
+#   so branches, worktrees and factory/jobs are still there on the next run.
+#   This script makes sure that checkout exists and is up to date.
+#
+#   Both the CronJob and the webhook Jobs use this same script. That way the
+#   clone logic lives in one place and the two cannot drift apart.
+#
+# Usage:
+#   factory-entrypoint              -> runs "factory run"  (all labelled issues)
+#   factory-entrypoint run 42       -> runs "factory run 42" (one issue)
+#   Every argument is handed to bin/factory as it is.
+#
+# Needs these environment variables:
+#   TARGET_REPO  the GitHub repo to work on, like "owner/name"   (required)
+#   GH_TOKEN     lets `gh` clone and push                          (required)
+#   REPO_DIR     the checkout on the PVC          (default /workspace/repo)
+#   LOCK_FILE    the lock file on the PVC (default /workspace/repo-factory/.factory.lock)
+#
+# What happens when it fails:
+#   `set -eu` stops the script at the first error or unset variable. The pod
+#   then exits non-zero, so Kubernetes shows the Job as failed. We do not try
+#   to carry on with a half-prepared checkout.
+#
+# Reading guide: 1. settings  2. lock  3. clone or update  4. run the factory.
+
+set -eu
+
+# ---------------------------------------------------------------- 1. settings
+# ${VAR:?msg} stops with "msg" when the variable is empty or missing.
+: "${TARGET_REPO:?TARGET_REPO is not set (expected owner/name)}"
+REPO_DIR="${REPO_DIR:-/workspace/repo}"
+LOCK_FILE="${LOCK_FILE:-/workspace/repo-factory/.factory.lock}"
+
+# With no arguments we do what the CronJob always did: "factory run".
+if [ "$#" -eq 0 ]; then
+  set -- run
+fi
+
+# ---------------------------------------------------------------- 2. lock
+# Why a lock? Step 3 does `git reset --hard` on the shared checkout. If two
+# pods did that at the same time (for example two webhooks that arrive close
+# together), one would wipe the work of the other.
+# A lock works like a "toilet occupied" sign: the second pod waits here until
+# the first one has finished. flock holds the lock as long as file descriptor 9
+# is open. That is until this process ends, even when it crashes, so a dead pod
+# can never leave the lock stuck.
+mkdir -p "$(dirname "$LOCK_FILE")"
+exec 9>"$LOCK_FILE"
+echo "factory-entrypoint: waiting for the lock ($LOCK_FILE)..."
+flock 9
+echo "factory-entrypoint: got the lock"
+
+# ---------------------------------------------------------------- 3. clone or update
+# Let git use the GH_TOKEN (through gh) for fetch and push over HTTPS.
+gh auth setup-git
+
+cd "$REPO_DIR"
+
+if [ -d .git ]; then
+  # Normal case: the checkout is already on the PVC. Bring it up to date.
+  git fetch origin --prune
+  # Ask the remote which branch is its default, so we do not hard-code "main".
+  DEF=$(git remote show origin | sed -n 's/.*HEAD branch: //p')
+  git checkout -f "$DEF"
+  git reset --hard "origin/$DEF"
+  # Forget worktrees whose folder is gone, so git does not complain about them.
+  git worktree prune
+else
+  # First run: the folder is not empty (factory/jobs is mounted there), so
+  # `gh repo clone` would refuse to clone into it. Trick: clone somewhere else
+  # without files (--no-checkout), move only the .git folder over, then check
+  # out the files in place.
+  gh repo clone "$TARGET_REPO" /tmp/clone -- --no-checkout
+  mv /tmp/clone/.git .git
+  git checkout -f HEAD
+fi
+
+# ---------------------------------------------------------------- 4. run the factory
+# We do not use `exec` here on purpose: it would also be fine for the lock
+# (file descriptor 9 is inherited), but a plain call keeps the order of events
+# easy to read. The exit code of the factory becomes the exit code of the pod.
+python3 /app/plugins/software-factory/bin/factory "$@"

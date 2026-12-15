@@ -4,8 +4,9 @@
 What does this do?
   GitHub sends a POST request to this service whenever something happens in a
   repo that has the webhook configured. This service checks whether the event
-  is an issue being labelled "factory", and if so, dispatches a factory run
-  for that specific issue number.
+  is an issue being labelled "factory", "factory:approved" or
+  "factory:answered", and if so, dispatches a factory run for that specific
+  issue number. The last two are the human replies that let a paused run go on.
 
 How the factory is started (JOB_COMMAND):
   The receiver does not know or care whether it runs inside Kubernetes, on a
@@ -16,7 +17,13 @@ How the factory is started (JOB_COMMAND):
     # Kubernetes (default) - uses the in-cluster K8s API, no kubectl needed:
     JOB_COMMAND=k8s-api
 
-    # Local development - runs the factory directly in the same process tree:
+    # Any non-Kubernetes setup (VM, Docker Compose, laptop). Use the entrypoint
+    # script: it clones or updates the repo and takes a lock, then runs the
+    # factory. Set TARGET_REPO, GH_TOKEN, REPO_DIR and LOCK_FILE for it.
+    JOB_COMMAND=sh /app/plugins/software-factory/bin/factory-entrypoint run {issue}
+
+    # Calling the factory directly also works, but then YOU must make sure the
+    # current directory is an up-to-date checkout of the target repo:
     JOB_COMMAND=python3 /app/plugins/software-factory/bin/factory run {issue}
 
     # Any other runner - kubectl, a custom script, etc.:
@@ -50,7 +57,9 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
+import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -70,11 +79,29 @@ JOB_COMMAND = os.environ.get("JOB_COMMAND", "k8s-api")
 # FACTORY_IMAGE: used only when JOB_COMMAND=k8s-api to fill the Job manifest.
 FACTORY_IMAGE = os.environ.get("FACTORY_IMAGE", "ghcr.io/marcoippel/software-factory:latest")
 
+# FACTORY_PVC: name of the PersistentVolumeClaim that holds the repo checkout,
+# the worktrees and the job state. It must be the same claim the CronJob uses.
+FACTORY_PVC = os.environ.get("FACTORY_PVC", "software-factory-pvc")
+
 # TARGET_REPO: the GitHub repo the factory will operate on.
 TARGET_REPO = os.environ.get("TARGET_REPO", "")
 
 # FACTORY_LABEL: the issue label that triggers a factory run.
 FACTORY_LABEL = os.environ.get("FACTORY_LABEL", "factory")
+
+# The factory pauses twice and waits for a human. These two labels are how the
+# human says "go on", so they must also start a run. The names match the
+# defaults in bin/factory (labels.approved and labels.answered). If a project
+# renames them in factory.yaml, set these variables to the same names.
+#   approved: "the spec is OK, go build"
+#   answered: "I answered your question"
+FACTORY_APPROVED_LABEL = os.environ.get("FACTORY_APPROVED_LABEL", "factory:approved")
+FACTORY_ANSWERED_LABEL = os.environ.get("FACTORY_ANSWERED_LABEL", "factory:answered")
+
+# Every label that starts a run. The labels the factory sets itself (such as
+# factory:spec-review) are NOT in this set on purpose: reacting to them would
+# make the factory wake itself up in a loop.
+TRIGGER_LABELS = {FACTORY_LABEL, FACTORY_APPROVED_LABEL, FACTORY_ANSWERED_LABEL}
 
 # K8S_NAMESPACE: the namespace where factory Jobs are created (k8s-api mode only).
 K8S_NAMESPACE = os.environ.get("K8S_NAMESPACE", "software-factory")
@@ -144,11 +171,29 @@ def dispatch_job(issue_number: int) -> bool:
     return _dispatch_subprocess(issue_number)
 
 
+# Serialises the subprocess backend: only one run at a time in this process.
+# See run() inside _dispatch_subprocess.
+_SUBPROCESS_LOCK = threading.Lock()
+
+
 def _dispatch_subprocess(issue_number: int) -> bool:
     """Run JOB_COMMAND as a subprocess with {issue} replaced by the issue number.
 
     This backend works anywhere Python runs — no Kubernetes required.
     It is the right choice for local development or any non-K8s environment.
+
+    The command runs in a background thread. We do NOT wait for it, for two
+    reasons:
+      - A factory run can take an hour. GitHub only waits about 10 seconds for
+        an answer and then marks the delivery as failed.
+      - This server handles one request at a time. If we waited, /health
+        would not answer either, and a liveness probe could kill the pod in
+        the middle of a run.
+    So "True" here means "the command was started", not "the run succeeded".
+    The result is written to the log when the command ends.
+
+    There is no timeout on purpose: the factory has its own limits per agent
+    and per check (see `timeouts` in bin/factory).
 
     The issue number comes from a verified GitHub webhook (HMAC checked before
     this point), so substituting it into the command is safe. We use shlex.split
@@ -158,28 +203,39 @@ def _dispatch_subprocess(issue_number: int) -> bool:
         issue_number: the GitHub issue number to substitute into the command.
 
     Returns:
-        True if the process exits with code 0, False otherwise.
+        True if the command was started, False if it could not be started
+        (for example because the program does not exist).
     """
     # Replace {issue} in the template with the actual issue number.
     cmd_str = JOB_COMMAND.replace("{issue}", str(issue_number))
     cmd = shlex.split(cmd_str)
 
-    log.info("Dispatching via subprocess: %s", cmd)
-    try:
-        result = subprocess.run(cmd, timeout=600)
-        if result.returncode != 0:
-            log.error("Command exited with code %d", result.returncode)
-            return False
-        return True
-    except FileNotFoundError:
-        log.error("Command not found: %s", cmd[0])
+    # Check the program exists *now*, so a typo in JOB_COMMAND gives GitHub a
+    # 500 right away instead of failing silently in the background.
+    if not cmd or shutil.which(cmd[0]) is None:
+        log.error("Command not found: %s", cmd[0] if cmd else "(empty JOB_COMMAND)")
         return False
-    except subprocess.TimeoutExpired:
-        log.error("Command timed out after 600 seconds")
-        return False
-    except Exception as e:
-        log.error("Unexpected error running command: %s", e)
-        return False
+
+    def run() -> None:
+        # One run at a time inside this process. Two webhooks close together
+        # would otherwise start two factories on the same checkout. (The
+        # factory-entrypoint script also has a lock, but a custom JOB_COMMAND
+        # may not use that script.)
+        with _SUBPROCESS_LOCK:
+            log.info("Dispatching via subprocess: %s", cmd)
+            try:
+                result = subprocess.run(cmd)
+            except OSError as e:
+                log.error("Could not run %s: %s", cmd, e)
+                return
+            if result.returncode != 0:
+                log.error("Issue #%d: command exited with code %d", issue_number, result.returncode)
+            else:
+                log.info("Issue #%d: command finished OK", issue_number)
+
+    # daemon=True: when the receiver stops, we do not hang on a running thread.
+    threading.Thread(target=run, name=f"factory-issue-{issue_number}", daemon=True).start()
+    return True
 
 
 def _dispatch_k8s_api(issue_number: int) -> bool:
@@ -281,16 +337,32 @@ def _build_job_manifest(issue_number: int) -> dict:
                     "restartPolicy": "Never",
                     "imagePullSecrets": [{"name": "github-registry-secret"}],
                     "serviceAccountName": "software-factory",
+                    # The PVC that holds the checkout, worktrees and job state.
+                    "volumes": [
+                        {"name": "state", "persistentVolumeClaim": {"claimName": FACTORY_PVC}},
+                    ],
                     "containers": [
                         {
                             "name": "software-factory",
                             "image": FACTORY_IMAGE,
                             "imagePullPolicy": "Always",
+                            # The entrypoint script clones or updates the repo on the
+                            # PVC (under a lock) and then runs "factory run <issue>".
+                            # It is the same script the CronJob uses. We call it
+                            # through `sh` so it works even if the executable bit
+                            # was lost when the file was copied.
                             "command": [
-                                "python3",
-                                "/app/plugins/software-factory/bin/factory",
+                                "sh",
+                                "/app/plugins/software-factory/bin/factory-entrypoint",
                                 "run",
                                 str(issue_number),
+                            ],
+                            # Same mounts as the CronJob. Job state and worktrees
+                            # must survive between runs: one run may stop at
+                            # "waiting for approval" and the next one continues.
+                            "volumeMounts": [
+                                {"name": "state", "subPath": "repo", "mountPath": "/workspace/repo"},
+                                {"name": "state", "subPath": "repo-factory", "mountPath": "/workspace/repo-factory"},
                             ],
                             "env": [
                                 {
@@ -332,7 +404,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
       1. Read the raw body (needed for signature verification).
       2. Verify the HMAC-SHA256 signature — reject with 401 if invalid.
       3. Check event type — only process "issues" events.
-      4. Check action and label — only act on "labeled" + FACTORY_LABEL.
+      4. Check action and label — only act on "labeled" + one of TRIGGER_LABELS
+         (factory, factory:approved, factory:answered).
       5. Dispatch the factory job via dispatch_job().
     """
 
@@ -364,7 +437,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
         label = payload.get("label", {}).get("name", "")
         issue_number = payload.get("issue", {}).get("number")
 
-        if action != "labeled" or label != FACTORY_LABEL:
+        # Only "labeled" events with one of the human trigger labels count.
+        if action != "labeled" or label not in TRIGGER_LABELS:
             self._respond(200, "Ignored")
             return
 
@@ -373,7 +447,10 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self._respond(400, "Missing issue number")
             return
 
-        log.info("Factory trigger for issue #%d via %s", issue_number, JOB_COMMAND)
+        log.info(
+            "Factory trigger for issue #%d (label %s) via %s",
+            issue_number, label, JOB_COMMAND,
+        )
 
         if dispatch_job(issue_number):
             self._respond(200, f"Dispatched factory for issue #{issue_number}")
