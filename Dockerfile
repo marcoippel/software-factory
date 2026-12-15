@@ -133,7 +133,9 @@ RUN git config --global --add safe.directory '*'
 # need a persistent home directory, but git and gh do need a writable one.
 WORKDIR /workspace
 
-# Default command: run the factory against all open factory-labelled issues.
-# The TARGET_REPO env var (set in the CronJob manifest) tells the platform adapter
-# which GitHub repo to watch.
-CMD ["python3", "/app/plugins/software-factory/bin/factory", "run"]
+# Default command: prepare the repo checkout, then run the factory against all
+# open factory-labelled issues. The entrypoint script clones or updates the repo
+# on the PVC (TARGET_REPO says which one) and then calls `factory run`. The
+# CronJob and the webhook Jobs both use it, so the clone logic lives in one place.
+# We call it through `sh` so the executable bit does not matter.
+CMD ["sh", "/app/plugins/software-factory/bin/factory-entrypoint"]
