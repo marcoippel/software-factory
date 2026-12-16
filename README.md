@@ -8,6 +8,8 @@ issue → intake → spec (Spec Kit) → [you approve the spec] → build → ch
 
 ## How the process works
 
+New to this? Start with [docs/how-it-works.md](docs/how-it-works.md): the same flow in plain words, with pictures of how the orchestrator talks to the agents and which agent does what.
+
 ```mermaid
 flowchart TD
     A([Issue with label <code>factory</code>]) --> B[Intake agent<br/>worth building? scope, risk]
@@ -23,7 +25,7 @@ flowchart TD
     F -->|fail| E
     F --> P{Protected paths<br/>untouched?}
     P -->|no: pipelines, infra, appsettings, factory/**| X2([Gate fails, job stops])
-    P -->|yes| R[Reviewers in parallel<br/>code · architecture · security]
+    P -->|yes| R[Reviewers, one after another<br/>code · architecture · security]
     R -->|not approved or unreadable| E
     R -->|all approved| H[Orchestrator pushes branch<br/>and opens draft PR]
     H --> G2{{"Human gate<br/>review and merge"}}
@@ -61,12 +63,39 @@ Then, in the project: fill in `factory/checks.py` (build, test, format), have `C
 
 `python3 <plugin>/bin/factory status` shows all jobs.
 
+## Scorers: a grade for every finished job
+
+When a job ends (`ready` or `needs_human`), a second agent, the **judge**, grades it. It is like a teacher grading a finished exam: it does not change the work and it never moves a job to another state. It only gives you numbers to follow over time.
+
+How it works:
+
+1. A scorer is a file `scorers/<slug>/scorer.md`: settings on top (the allowed labels, each with a score from 0 to 1, and `passingScore`), the grading guide (the *rubric*) below. The format follows the Open Factory Spec.
+2. The judge reads the job (spec, diff, checks and review reports) and writes `LABEL: <value>` on the first line of its result file, with a short explanation.
+3. The script looks the label up and stores the score. A missing or unknown label counts as score 0 (fail closed).
+
+The plugin ships two scorers, `job-quality` and `spec-quality`. Add your own in `factory/scorers/<slug>/scorer.md`. A scorer with the same slug as a plugin scorer replaces it. Set `samplingRate: 0` in it to switch one off, or a lower number to grade only that percentage of the jobs.
+
+Where do you see the results?
+
+- `factory status` has a `score=` column (the mean of the grades).
+- `factory score` lists every job with its grades. `factory score 42` shows one job, with the judge's first sentence and the path of the full explanation.
+- The full explanation is a plain file: `factory/jobs/<id>/scores/<slug>.md`. The numbers are in `factory/jobs/<id>/job.json` under `scores`.
+- **On the issue:** the factory posts the grades as a comment on the issue as soon as they are ready, with the judge's first sentence per scorer. On a server you do not have to read any logs. Switch it off with `scoring.post_to_issue: false`.
+- Want it on the pull request too? Set `scoring.post_to_pr: true` in `factory.yaml`.
+
+Good to know:
+
+- Every grade costs agent tokens (two scorers = two extra agent runs per finished job). Lower `samplingRate`, or set `scoring.enabled: false` to grade only on request.
+- `factory score 42 --run` grades a job now. Use it for jobs that finished before scoring existed, or after you changed a rubric.
+- A judge is an AI too and can be wrong. Treat a grade as a signal, not as a verdict. The human review of the pull request stays the real gate.
+
 ## How it is put together
 
 | Part | Where | Role |
 |---|---|---|
 | Orchestrator | `bin/factory` | Script. Owns the state, the gates and the pushes. An agent cannot skip a step. |
-| Agents | `agents/*.md` | Prompts for intake, spec-writer, builder and three reviewers. Can be overridden per project in `factory/agents/`. |
+| Agents | `agents/*.md` | Prompts for intake, spec-writer, builder, three reviewers and the judge. Can be overridden per project in `factory/agents/`. |
+| Scorers | `scorers/<slug>/scorer.md` | Rubrics the judge grades a finished job with. Add your own in `factory/scorers/`. |
 | Harness adapter | `adapters/harness/` | Starts one agent with one AI tool (now: Claude Code; Codex is a stub). |
 | Platform adapter | `adapters/platform/` | Issues, labels, PRs (now: GitHub; Azure DevOps is a stub). |
 | Profile | `profiles/<name>/` | Checks, checklists and protected paths per technology (now: `dotnet`). |
@@ -99,7 +128,7 @@ This repo is public, so anyone can add the marketplace. Keep customer-specific m
 
 ## Testing
 
-`python3 tests/e2e.py` runs the whole flow with fake adapters (no AI or GitHub): happy path, failing checks, change to a protected path.
+`python3 tests/e2e.py` runs the whole flow with fake adapters (no AI or GitHub): happy path, failing checks, change to a protected path, and the grades of the scorers.
 
 ## Status
 
