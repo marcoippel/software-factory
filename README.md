@@ -8,6 +8,8 @@ issue → intake → spec (Spec Kit) → [you approve the spec] → build → ch
 
 ## How the process works
 
+New to this? Start with [docs/how-it-works.md](docs/how-it-works.md): the same flow in plain words, with pictures of how the orchestrator talks to the agents and which agent does what.
+
 ```mermaid
 flowchart TD
     A([Issue with label <code>factory</code>]) --> B[Intake agent<br/>worth building? scope, risk]
@@ -23,7 +25,7 @@ flowchart TD
     F -->|fail| E
     F --> P{Protected paths<br/>untouched?}
     P -->|no: pipelines, infra, appsettings, factory/**| X2([Gate fails, job stops])
-    P -->|yes| R[Reviewers in parallel<br/>code · architecture · security]
+    P -->|yes| R[Reviewers, one after another<br/>code · architecture · security]
     R -->|not approved or unreadable| E
     R -->|all approved| H[Orchestrator pushes branch<br/>and opens draft PR]
     H --> G2{{"Human gate<br/>review and merge"}}
