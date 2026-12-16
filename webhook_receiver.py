@@ -379,6 +379,24 @@ def _build_job_manifest(issue_number: int) -> dict:
                                         "key": "GH_TOKEN",
                                     }},
                                 },
+                                {
+                                    "name": "TELEGRAM_BOT_TOKEN",
+                                    "valueFrom": {"secretKeyRef": {
+                                        "name": "software-factory-secret",
+                                        "key": "TELEGRAM_BOT_TOKEN",
+                                        # optional=True means the Job still starts when the
+                                        # secret key is missing (e.g. Telegram not configured).
+                                        "optional": True,
+                                    }},
+                                },
+                                {
+                                    "name": "TELEGRAM_CHAT_ID",
+                                    "valueFrom": {"secretKeyRef": {
+                                        "name": "software-factory-secret",
+                                        "key": "TELEGRAM_CHAT_ID",
+                                        "optional": True,
+                                    }},
+                                },
                                 {"name": "TARGET_REPO", "value": TARGET_REPO},
                             ],
                             "resources": {
