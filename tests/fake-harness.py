@@ -6,6 +6,8 @@ well-behaved agent would write, so the orchestrator can be tested quickly, for
 free and with the same result every time. The issue title steers the scenario:
   "BREAK"   in the title -> the builder leaves a file that makes checks.py fail
   "PROTECT" in the title -> the builder touches a protected path (a workflow file)
+The judges (roles starting with "scorer-") grade "approve" unless the title has BREAK or PROTECT
+(then "block"). The scorer called "scorer-flaky" answers without a label, to test "unreadable".
 """
 import os
 import pathlib
@@ -39,5 +41,12 @@ elif role == "builder":
 elif role.startswith("reviewer-"):
     # Every reviewer approves. (Failing reviews are not covered by this test yet.)
     out.write_text("VERDICT: PASS\n\nLooks fine.\n")
+elif role == "scorer-flaky":
+    # A judge that ignores the answer format: the orchestrator must count this as score 0.
+    out.write_text("I think it is fine, no label from me.\n")
+elif role.startswith("scorer-"):
+    # Same label values as the default scorers. Bad titles get the lowest grade.
+    bad = "BREAK" in title or "PROTECT" in title
+    out.write_text(f"LABEL: {'block' if bad else 'approve'}\n\nFake judge says so.\n")
 else:
     sys.exit(f"unknown role {role}")

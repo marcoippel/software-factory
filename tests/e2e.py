@@ -2,6 +2,7 @@
 """End-to-end test of the orchestrator with fake adapters (no AI, no GitHub). Runs on Windows and Linux.
 
 Three issues: happy path, failing checks, and a change to a protected path.
+After they finish, the scorers (judge agents) must have graded each one, without changing its state.
 
 How the test works, in short:
   1. Build a throw-away git project in a temp folder, with a "bare" repo as its origin
@@ -68,6 +69,16 @@ def test(t):
     for r in ("code", "security", "architecture"):
         (proj / f"factory/checklists/{r}.md").write_text(f"# {r}\n")
     (proj / ".gitignore").write_text("/factory/jobs/\n")
+    # Three project scorers next to the plugin's defaults (job-quality, spec-quality):
+    #   flaky  - its fake judge answers without a label        -> must count as "unreadable", score 0
+    #   off    - samplingRate 0                                -> must never run automatically
+    #   broken - labels that can never fail                    -> must show up as an error, not crash
+    labels = lambda *scores: "".join(f"  - value: l{i}\n    score: {sc}\n    description: d\n" for i, sc in enumerate(scores))
+    for slug, head in (("flaky", "name: Flaky\nlabels:\n" + labels(1.0, 0.0)),
+                       ("off", "name: Off\nsamplingRate: 0\nlabels:\n" + labels(1.0, 0.0)),
+                       ("broken", "name: Broken\nlabels:\n" + labels(1.0, 0.9))):
+        (proj / f"factory/scorers/{slug}").mkdir(parents=True)
+        (proj / f"factory/scorers/{slug}/scorer.md").write_text(f"---\n{head}---\nRubric text.\n")
     git("add", "-A")
     git("commit", "-qm", "init")
     git("branch", "-M", "main")
@@ -126,6 +137,43 @@ def test(t):
         if needle not in note:
             sys.exit(f"FAIL issue {n}: {note}")
         print(f"ok   issue {n}: {label}")
+
+    # --- Scorers: every finished job is graded, and grading never changes a job's state ---
+    print("== scorers")
+    scores = lambda n: {r["scorer"]: r for r in job(n)["scores"]}
+    for n, want_label, want_score in (("001", "approve", 1.0), ("002", "block", 0.0), ("003", "block", 0.0)):
+        got = scores(n)
+        for slug in ("job-quality", "spec-quality"):
+            r = got[slug]
+            if (r["label"], r["score"]) != (want_label, want_score) or r["passed"] != (want_score >= 0.8):
+                sys.exit(f"FAIL issue {n} {slug}: {r}")
+        if got["flaky"]["label"] != "unreadable" or got["flaky"]["score"] != 0.0 or got["flaky"]["passed"]:
+            sys.exit(f"FAIL issue {n}: an unreadable judge answer must score 0, got {got['flaky']}")
+        if "off" in got:
+            sys.exit(f"FAIL issue {n}: scorer with samplingRate 0 ran automatically")
+        if "error" not in got["broken"]:
+            sys.exit(f"FAIL issue {n}: an invalid scorer must be reported as an error")
+        if not (job(n)["state"] == {"001": "ready"}.get(n, "needs_human")):
+            sys.exit(f"FAIL issue {n}: scoring changed the state")
+        print(f"ok   issue {n} graded: {want_label}")
+    # The grades must also be a comment on the issue (that is where people look, not in server logs).
+    db = json.loads(db_path.read_text())
+    posted = [c for c in db["comments"] if "Factory scores" in str(c)]
+    if len(posted) != 3 or not all("job-quality" in str(c) and "Average" in str(c) for c in posted):
+        sys.exit(f"FAIL: expected one score comment per job, got {len(posted)}: {db['comments'][-1:]}")
+    print("ok   scores are posted as a comment on each issue")
+    out = factory("status").stdout
+    if "score=0.67" not in out or "score=0.00" not in out:   # 001: (1+1+0)/3, 002/003: (0+0+0)/3
+        sys.exit(f"FAIL: status shows no scores:\n{out}")
+    print("ok   factory status shows the scores")
+    # `factory score 1` must show the grades, `--run` must replace them (the 'off' scorer runs when asked).
+    shown = factory("score", "1").stdout
+    if "job-quality: approve" not in shown or "factory/jobs/" not in shown:
+        sys.exit(f"FAIL: factory score output:\n{shown}")
+    r = factory("score", "1", "--run")
+    if r.returncode or "off" not in scores("001"):
+        sys.exit(f"FAIL: factory score --run:\n{r.stdout}{r.stderr}")
+    print("ok   factory score shows and re-runs the grades")
 
     # --- Safety rules: the factory may only push factory/* branches, and PRs must be drafts ---
     print("== no illegal transitions, no pushes outside factory/*")

@@ -51,6 +51,16 @@ agents:
   reviewer-code:         { model: sonnet, tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
   reviewer-security:     { model: opus,   tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
   reviewer-architecture: { model: sonnet, tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
+  scorer:                { model: sonnet, tools: "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" }
+
+# Scorers: after a job ends in ready or needs_human, a judge agent grades it against the rubrics
+# in scorers/<slug>/scorer.md (the plugin's defaults, plus your own in factory/scorers/).
+# A grade never changes the state of a job. See the results with: factory score
+# Every grade costs agent tokens. Lower a scorer's samplingRate (in its scorer.md) to grade fewer jobs.
+scoring:
+  enabled: true               # false = only grade when you run `factory score <issue> --run`
+  post_to_issue: true         # post the grades as a comment on the issue, so you need not read server logs
+  post_to_pr: false           # true = also post the grades as a comment on the pull request
 
 # Time limits. A step that takes longer is stopped and the job is parked as failed.
 timeouts:

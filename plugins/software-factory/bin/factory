@@ -8,7 +8,8 @@ skip a station, because it is not the one that decides what comes next.
 Commands:
   factory init --profile dotnet --platform github --harness claude-code
   factory run [ISSUE]     drive all labelled issues (or one) as far as possible
-  factory status          show all jobs
+  factory status          show all jobs (with their score, when they have one)
+  factory score [ISSUE]   show what the scorers said; with --run, judge the job now
 
 How to read this file (top to bottom):
   1. Config and the state machine (TRANSITIONS, DEFAULTS)
@@ -18,13 +19,17 @@ How to read this file (top to bottom):
   4. Git helpers: every job works in its own git worktree on a factory/* branch
   5. Agents: how a prompt is built and a harness adapter is started
   6. Stations: do_intake, do_spec, do_build, do_gate, do_review
-  7. step() / drive(): the loop that moves a job through the stations
-  8. Commands: run, status, init
+  7. Scorers: a judge agent grades a finished job against a rubric (after the stations, outside the flow)
+  8. step() / drive(): the loop that moves a job through the stations
+  9. Commands: run, status, score, init
 
 The happy path, as job states:
   new -> intake -> spec -> spec_review -> build -> gate -> review -> ready
 Failing checks or reviewer feedback send the job back to build (at most
 `rounds` times), after that it goes to needs_human.
+
+Scoring is not a state. When a job ends in `ready` or `needs_human`, the scorers
+look at it afterwards and write a grade. A grade never changes the job's state.
 """
 from __future__ import annotations
 
@@ -34,6 +39,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -68,6 +74,9 @@ TRANSITIONS = {
 }
 # States a job never leaves again.
 TERMINAL = {"ready", "needs_human", "rejected", "failed"}
+# Finished jobs that did real work. Only these are worth grading: a rejected job
+# never got built and a failed job crashed, so there is nothing to judge.
+SCORABLE = {"ready", "needs_human"}
 
 # Built-in defaults. factory/factory.yaml in the project is merged over this,
 # so a project only needs to write down what differs.
@@ -94,7 +103,17 @@ DEFAULTS = {
         # added when intake tagged the issue with that surface
         "surfaces": {"security": ["security"], "database": ["architecture"], "api": ["architecture"]},
     },
-    "agents": {},                # per-role overrides: model, tools, timeout_minutes
+    # Per-role overrides: model, tools, timeout_minutes. Only the judge has a built-in default:
+    # it may read the repo and run read-only git commands, but it can never edit code.
+    "agents": {
+        "scorer": {"model": "sonnet",
+                   "tools": "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"},
+    },
+    "scoring": {
+        "enabled": True,         # judge every finished job automatically (false = only `factory score --run`)
+        "post_to_issue": True,   # post the grades as a comment on the issue (where you already look)
+        "post_to_pr": False,     # also post the grades as a comment on the pull request
+    },
     "timeouts": {"agent_minutes": 45, "checks_minutes": 30},
 }
 
@@ -306,20 +325,27 @@ def read_agent(ctx: Ctx, role: str) -> str:
     raise RuntimeError(f"no agent prompt for {role}")
 
 
-def run_agent(ctx: Ctx, job, role: str, out_rel: str, workdir: pathlib.Path, context: dict | None = None) -> str:
+def run_agent(ctx: Ctx, job, role: str, out_rel: str, workdir: pathlib.Path, context: dict | None = None,
+              prompt_role: str | None = None, extra_prompt: str = "", agent_cfg: dict | None = None) -> str:
     """Run one agent and return the text of the result file it wrote.
 
     1. Build the prompt: the role's prompt + a "Context" block with facts about this job
        (issue file, base commit, protected paths, where to write the result, ...).
     2. Start the harness adapter in `workdir`, passing everything through FACTORY_* env vars.
     3. Raise if the agent did not write its result file (that makes the job `failed`).
+
+    Three optional extras exist for the scorers, which share one prompt but run many times:
+      prompt_role  load agents/<prompt_role>.md instead of agents/<role>.md. `role` then only
+                   names the files (prompt, log) of this run, so every scorer keeps its own.
+      extra_prompt text added between the role prompt and the Context block (the rubric).
+      agent_cfg    model/tools to use instead of the `agents.<role>` entry of factory.yaml.
     """
     jd = jdir(ctx, job)
     out = jd / out_rel
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()  # a stale result from an earlier run must not count as this run's result
-    spec = ctx.cfg["agents"].get(role, {})
+    spec = agent_cfg if agent_cfg is not None else ctx.cfg["agents"].get(role, {})
     ctxlines = {
         "Job": job["id"], "Issue number": job["issue"], "Round": job["round"],
         "Base branch": ctx.cfg["base_branch"], "Base commit": job["base_sha"],
@@ -333,7 +359,7 @@ def run_agent(ctx: Ctx, job, role: str, out_rel: str, workdir: pathlib.Path, con
     # Keep the exact prompt and the raw log per role and round, for debugging and audit.
     pf = jd / "prompts" / f"{role}-round{job['round']}.md"
     pf.parent.mkdir(exist_ok=True)
-    pf.write_text(read_agent(ctx, role) + block + "\n", encoding="utf-8")
+    pf.write_text(read_agent(ctx, prompt_role or role) + extra_prompt + block + "\n", encoding="utf-8")
     log = jd / "logs" / f"{role}-round{job['round']}.log"
     log.parent.mkdir(exist_ok=True)
     # The contract with harness adapters (see adapters/README.md).
@@ -543,6 +569,208 @@ def escalate(ctx: Ctx, job, reason: str):
     move(ctx, job, "needs_human", reason)
 
 
+# ---------------------------------------------------------------- scorers
+# A scorer is a second opinion AFTER the work is done. A judge agent reads a
+# finished job and picks one label from a list, for example approve / needs_work / block.
+# Each label has a score between 0 and 1. The script turns the label into a number.
+#
+# Compare it with a teacher who grades a finished exam. The teacher does not change the
+# answers and does not decide whether the student may continue. So a grade never moves
+# a job to another state. It only gives you numbers to follow over time.
+#
+# A scorer is one file: scorers/<slug>/scorer.md. Frontmatter (the settings) on top,
+# the rubric (the grading guide, in plain text) below. The format follows the Open
+# Factory Spec. The plugin ships defaults; a project can add its own in factory/scorers/.
+# A project scorer with the same slug as a plugin scorer replaces it.
+
+def parse_scorer(slug: str, path: pathlib.Path) -> dict:
+    """Read and check one scorer.md. Returns a dict; raises ValueError when the file is not usable.
+
+    Checked here, so a typo is found before we spend tokens on a judge:
+      - there is frontmatter and a non-empty rubric;
+      - there are at least two labels with unique values and scores between 0 and 1;
+      - at least one label passes and one fails (otherwise the grade says nothing);
+      - the scorer judges the whole job (the only scope we support).
+    """
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    m = re.match(r"---\n(.*?)\n---\n?(.*)\Z", text, re.S)
+    if not m:
+        raise ValueError("no '---' frontmatter at the top of the file")
+    meta = yaml.safe_load(m.group(1)) or {}
+    if not isinstance(meta, dict):
+        raise ValueError("frontmatter must be a YAML mapping")
+    rubric = m.group(2).strip()
+    if not rubric:
+        raise ValueError("the rubric (text below the frontmatter) is empty")
+    # The spec can also aim a scorer at one worker or stage. We judge whole jobs only,
+    # so refuse those instead of silently doing something else.
+    if meta.get("workers") or meta.get("stages") or meta.get("scopeMode", "task") != "task":
+        raise ValueError("only whole-job scorers are supported (leave out workers/stages, or use scopeMode: task)")
+    passing = meta.get("passingScore", 0.8)
+    rate = meta.get("samplingRate", 100)
+    if not isinstance(passing, (int, float)) or not 0 <= passing <= 1:
+        raise ValueError("passingScore must be a number from 0 to 1")
+    if not isinstance(rate, (int, float)) or not 0 <= rate <= 100:
+        raise ValueError("samplingRate must be a number from 0 to 100 (a percentage)")
+    labels, seen = [], set()
+    for lab in meta.get("labels") or []:
+        value = str(lab.get("value", "")).strip().lower() if isinstance(lab, dict) else ""
+        score = lab.get("score") if isinstance(lab, dict) else None
+        if not value or value in seen or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+            raise ValueError(f"bad label {lab!r}: each label needs a unique 'value' and a 'score' from 0 to 1")
+        seen.add(value)
+        labels.append({"value": value, "score": float(score), "description": str(lab.get("description", ""))})
+    if len(labels) < 2:
+        raise ValueError("at least two labels are needed")
+    if not any(l["score"] >= passing for l in labels) or not any(l["score"] < passing for l in labels):
+        raise ValueError("need one label at or above passingScore and one below it")
+    return {"slug": slug, "name": str(meta.get("name") or slug), "labels": labels,
+            "passing": float(passing), "rate": float(rate), "model": meta.get("model"), "rubric": rubric}
+
+
+def load_scorers(ctx: Ctx) -> list[dict]:
+    """All scorers: the plugin's, then the project's (same slug = the project's wins).
+
+    A broken scorer file does not stop the others. It comes back as {"slug", "error"}
+    so the caller can show the problem next to the real grades.
+    """
+    found = {}
+    for base in (PLUGIN / "scorers", ctx.root / "factory/scorers"):  # later entries overwrite earlier ones
+        for f in sorted(base.glob("*/scorer.md")):
+            found[f.parent.name] = f
+    out = []
+    for slug, f in sorted(found.items()):
+        try:
+            out.append(parse_scorer(slug, f))
+        except (ValueError, yaml.YAMLError, OSError) as e:
+            out.append({"slug": slug, "error": f"invalid scorer file {f}: {e}"})
+    return out
+
+
+def judge(ctx: Ctx, job, sc: dict, workdir: pathlib.Path) -> dict:
+    """Run one judge agent for one scorer and turn its answer into a grade.
+
+    The judge writes `LABEL: <value>` on the first line of scores/<slug>.md. We look the
+    value up in the scorer's own label list. An unknown or missing label counts as
+    score 0 ("unreadable"): we never invent a good grade (fail closed).
+    """
+    jd = jdir(ctx, job)
+    labels = "\n".join(f"- `{l['value']}` (score {l['score']:.2f}): {l['description']}" for l in sc["labels"])
+    # Rubric and label list are appended to the shared judge prompt (agents/scorer.md).
+    extra = (f"\n\n## Rubric: {sc['name']}\n{sc['rubric']}\n\n## How to answer\n"
+             "The first line of the result file must be exactly `LABEL: <value>`, where <value> is one of:\n"
+             f"{labels}\n\nThen explain in a few short lines why. Point to files and lines.\n")
+    cfg = dict(ctx.cfg["agents"].get("scorer", {}))
+    if sc.get("model"):
+        cfg["model"] = sc["model"]  # a scorer may ask for its own model (for example opus for security)
+    last = job["history"][-1]["note"] if job["history"] else ""
+    text = run_agent(ctx, job, f"scorer-{sc['slug']}", f"scores/{sc['slug']}.md", workdir, {
+        "Final state": f"{job['state']} ({last})",
+        "Spec": jd / "spec.md",
+        "Diff to judge": f"git diff {job['base_sha']} HEAD" if job["base_sha"] else "none (no code was written)",
+        "Reports (checks.md, build.md, review-*.md per round)": jd,
+        "Job record": jd / "job.json"},
+        prompt_role="scorer", extra_prompt=extra, agent_cfg=cfg)
+    raw = (field(text, "LABEL") or "").strip("`'\" ").lower()
+    chosen = next((l for l in sc["labels"] if l["value"] == raw), None)
+    score = chosen["score"] if chosen else 0.0
+    return {"scorer": sc["slug"], "name": sc["name"], "label": chosen["value"] if chosen else "unreadable",
+            "score": score, "passing": sc["passing"], "passed": score >= sc["passing"],
+            "file": f"scores/{sc['slug']}.md", "at": now()}
+
+
+def score_job(ctx: Ctx, job, sample: bool = True) -> list[dict]:
+    """Grade a finished job with every scorer and store the grades in job.json.
+
+    sample=True is the automatic run: each scorer only runs for `samplingRate` percent of
+    the jobs (100 = always, 0 = never). `factory score --run` passes sample=False, so a
+    person who asks for a grade always gets one.
+
+    This function never raises and never changes job["state"]. A judge that crashes
+    leaves an {"error": ...} entry in the list. Grading is extra, so it must not break the flow.
+    The grades are posted as a comment on the issue (and, if you ask for it, on the PR).
+    """
+    wt = ctx.wts / job["id"]
+    workdir = wt if wt.exists() else ctx.root  # judges look at the job's own checkout when there is one
+    results = []
+    for sc in load_scorers(ctx):
+        if "error" in sc:
+            results.append({"scorer": sc["slug"], "error": sc["error"], "at": now()})
+            continue
+        if sample and random.random() * 100 >= sc["rate"]:  # random() is in [0, 1): rate 100 always runs, 0 never
+            continue
+        try:
+            results.append(judge(ctx, job, sc, workdir))
+        except Exception as e:  # noqa: BLE001 - a broken judge must not hurt the job
+            results.append({"scorer": sc["slug"], "error": str(e)[:300], "at": now()})
+    job["scores"] = results
+    save(ctx, job)
+    for r in results:
+        print(f"[{job['id']}] score {r['scorer']}: " + (f"ERROR {r['error'][:120]}" if "error" in r
+              else f"{r['label']} ({r['score']:.2f}, {'pass' if r['passed'] else 'below passing'})"), flush=True)
+    post_scores(ctx, job, results)
+    return results
+
+
+def post_scores(ctx: Ctx, job, results: list[dict]):
+    """Tell people the grades, so nobody has to dig in logs on the server.
+
+    The issue is the default place: that is where you already follow the job. The pull
+    request is optional. A comment that cannot be posted (GitHub down, no permission) is
+    reported on stderr and ignored: the grades are already saved in job.json.
+    """
+    if not results:
+        return  # every scorer was sampled out: nothing to say
+    cfg = ctx.cfg["scoring"]
+    lines = []
+    for r in results:
+        lines.append(f"- **{r['scorer']}**: " + score_text(r).split(": ", 1)[1])
+        if "error" not in r:
+            body = jdir(ctx, job) / r["file"]
+            # First real sentence of the judge's explanation (line 1 is the LABEL line).
+            why = next((l.strip() for l in body.read_text(encoding="utf-8").splitlines()[1:]
+                        if l.strip() and not l.startswith("#")), "") if body.exists() else ""
+            if why:
+                lines.append(f"  - {why[:300]}")
+    avg = average_score(job)
+    text = (f"### Factory scores for job `{job['id']}` ({job['state']})\n\n" + "\n".join(lines)
+            + (f"\n\nAverage: {avg:.2f}" if avg is not None else "")
+            + f"\n\nA second AI judged this job. Treat it as a signal, not as a verdict. "
+              f"Full explanations: `factory/jobs/{job['id']}/scores/`.\n")
+    try:
+        if cfg.get("post_to_issue", True):
+            say(ctx, job, text, "scores")
+        if cfg.get("post_to_pr") and job.get("pr"):
+            f = jdir(ctx, job) / "score-summary.md"
+            f.write_text(text, encoding="utf-8")
+            ctx.plat("pr-comment", job["pr"], str(f))
+    except Exception as e:  # noqa: BLE001 - posting is a courtesy; it must not break grading
+        print(f"[{job['id']}] could not post the scores: {e}", file=sys.stderr)
+
+
+def auto_score(ctx: Ctx, job):
+    """Called when a job has just finished: grade it unless scoring is switched off. Never raises."""
+    if not ctx.cfg["scoring"].get("enabled", True) or job["state"] not in SCORABLE:
+        return
+    try:
+        score_job(ctx, job)
+    except Exception as e:  # noqa: BLE001 - last safety net; the job itself is already done
+        print(f"[{job['id']}] scoring failed: {e}", file=sys.stderr)
+
+
+def score_text(r: dict) -> str:
+    """One readable line for one grade (also used in the PR comment)."""
+    if "error" in r:
+        return f"{r['scorer']}: ERROR - {r['error'][:160]}"
+    return f"{r['scorer']}: {r['label']} (score {r['score']:.2f}, {'passed' if r['passed'] else 'below passing ' + format(r['passing'], '.2f')})"
+
+
+def average_score(job) -> float | None:
+    """Mean of the real grades of a job (errors are left out). None when there are none."""
+    nums = [r["score"] for r in job.get("scores") or [] if "error" not in r]
+    return sum(nums) / len(nums) if nums else None
+
+
 # ---------------------------------------------------------------- the loop
 
 def step(ctx: Ctx, job) -> bool:
@@ -591,10 +819,15 @@ def drive(ctx: Ctx, job):
     The cap of 60 steps is a safety net against an endless loop. Any exception
     parks the job as `failed` (with the error in its history) instead of
     crashing the whole run, so other jobs continue.
+
+    When the job reaches `ready` or `needs_human` during THIS call, the scorers grade it.
+    Jobs that were already finished before this call are not graded again here: that
+    would cost tokens on every run (use `factory score --run` for those).
     """
+    was_live = job["state"] not in TERMINAL
     for _ in range(60):
         if job["state"] in TERMINAL:
-            return
+            break
         try:
             if not step(ctx, job):
                 return
@@ -603,6 +836,8 @@ def drive(ctx: Ctx, job):
             if job["state"] not in TERMINAL:
                 move(ctx, job, "failed", str(e)[:300])
             return
+    if was_live:
+        auto_score(ctx, job)
 
 
 # ---------------------------------------------------------------- commands
@@ -633,13 +868,47 @@ def cmd_run(args):
 
 
 def cmd_status(_args):
-    """factory status: one line per job."""
+    """factory status: one line per job. The score column is empty until a job has been graded."""
     ctx = Ctx(repo_root())
     jobs = all_jobs(ctx)
     if not jobs:
         print("no jobs yet")
     for j in jobs:
-        print(f"{j['id']:<40} {j['state']:<12} risk={j['risk']:<6} round={j['round']} {j.get('pr') or ''}")
+        avg = average_score(j)
+        score = f"score={avg:.2f}" if avg is not None else "score=-"
+        print(f"{j['id']:<40} {j['state']:<12} risk={j['risk']:<6} round={j['round']} {score:<11} {j.get('pr') or ''}")
+
+
+def cmd_score(args):
+    """factory score [ISSUE] [--run]: show the grades of the scorers.
+
+    Without --run it only reads what is stored in job.json. With --run (needs an ISSUE)
+    the judges look at that job right now and the old grades are replaced. Use --run for
+    a job that finished before scoring existed, or after you changed a rubric.
+    """
+    ctx = Ctx(repo_root())
+    jobs = [j for j in all_jobs(ctx) if not args.issue or j["issue"] == args.issue]
+    if not jobs:
+        sys.exit("no such job" if args.issue else "no jobs yet")
+    if args.run:
+        if not args.issue:
+            sys.exit("--run needs an issue number: factory score 42 --run")
+        job = jobs[0]
+        if job["state"] not in SCORABLE:
+            sys.exit(f"job is {job['state']}: only ready or needs_human jobs can be scored")
+        score_job(ctx, job, sample=False)
+    for j in jobs:
+        if j.get("scores") is None:
+            print(f"{j['id']}  {j['state']}  not scored")
+            continue
+        print(f"{j['id']}  {j['state']}  " + ("average " + format(average_score(j), ".2f") if average_score(j) is not None else "no grades"))
+        for r in j["scores"]:
+            print(f"  {score_text(r)}")
+            if "error" not in r:
+                # Show the judge's first sentence of explanation, then where the full text is.
+                body = (jdir(ctx, j) / r["file"]).read_text(encoding="utf-8") if (jdir(ctx, j) / r["file"]).exists() else ""
+                why = next((l.strip() for l in body.splitlines()[1:] if l.strip() and not l.startswith("#")), "")
+                print(f"    {why[:140]}\n    -> factory/jobs/{j['id']}/{r['file']}" if why else f"    -> factory/jobs/{j['id']}/{r['file']}")
 
 
 def cmd_init(args):
@@ -696,6 +965,10 @@ def main():
     r.set_defaults(fn=cmd_run)
     s = sub.add_parser("status")
     s.set_defaults(fn=cmd_status)
+    sc = sub.add_parser("score")
+    sc.add_argument("issue", nargs="?", type=int)
+    sc.add_argument("--run", action="store_true", help="judge the job now (replaces stored grades)")
+    sc.set_defaults(fn=cmd_score)
     a = ap.parse_args()
     a.fn(a)
 
