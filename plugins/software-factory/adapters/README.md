@@ -34,3 +34,28 @@ Subcommands, run from the repository root. See `github.py` for the reference imp
 - `pr-comment <pr-url> <file>`, `ensure-labels <name>...`
 
 The orchestrator itself only pushes `factory/*` branches and never merges.
+
+## Notify adapter (`adapters/notify/<name>.*`)
+
+Called when something worth reporting happens. Configure with `notify: <name>` in `factory/factory.yaml`. Leave empty (the default) to disable notifications.
+
+```
+notify <event> <job_id> <issue_number> <title> <pr_url_or_dash> <detail>
+```
+
+| Argument | Example |
+|---|---|
+| event | `ready`, `needs_human`, `failed` |
+| job_id | `042-add-dark-mode-support` |
+| issue_number | `42` |
+| title | `Add dark mode support` |
+| pr_url_or_dash | `https://github.com/…/pull/7` or `-` |
+| detail | `code=PASS, security=PASS` or error snippet |
+
+Exit code is ignored — a failed notification must never kill a job.
+
+**Built-in adapters**
+
+| Name | Description |
+|---|---|
+| `telegram` | Sends a formatted message via the Telegram Bot API. Needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the environment. |
