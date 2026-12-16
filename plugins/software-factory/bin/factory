@@ -34,6 +34,7 @@ look at it afterwards and write a grade. A grade never changes the job's state.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import fnmatch
 import json
@@ -529,16 +530,39 @@ def route(ctx: Ctx, job) -> list[str]:
 
 
 def do_review(ctx: Ctx, job):
-    """Run the selected reviewer agents. Everyone must answer PASS; otherwise back to build or escalate."""
+    """Run the selected reviewer agents in parallel, then act on the combined verdicts.
+
+    Each reviewer is an independent subprocess (a harness adapter call). They all
+    read the same worktree and write to their own output files, so running them
+    simultaneously is safe — there is no shared mutable state between them.
+
+    Running them in parallel cuts review time from (N * agent_time) to roughly
+    max(agent_time), i.e. 3 reviewers take as long as the slowest one, not all three.
+    """
     wt = ensure_worktree(ctx, job)
-    verdicts = {}
-    for role in route(ctx, job):
+    roles = route(ctx, job)
+
+    def _run_one(role: str) -> tuple[str, str]:
+        """Run one reviewer and return (role, PASS|CHANGES). Called from a thread."""
         text = run_agent(ctx, job, f"reviewer-{role}", f"round-{job['round']}/review-{role}.md", wt, {
             "Checklist": ctx.root / f"factory/checklists/{role}.md",
             "Diff to review": f"git diff {job['base_sha']} HEAD",
             "Spec": jdir(ctx, job) / "spec.md"})
         v = (field(text, "VERDICT") or "").upper()
-        verdicts[role] = v if v in ("PASS", "CHANGES") else "CHANGES"  # unreadable = not approved
+        # An unreadable verdict is treated as "not approved" (fail closed).
+        return role, v if v in ("PASS", "CHANGES") else "CHANGES"
+
+    verdicts: dict[str, str] = {}
+    # max_workers is capped at the number of roles so we never spin up idle threads.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(roles)) as pool:
+        futures = {pool.submit(_run_one, role): role for role in roles}
+        for future in concurrent.futures.as_completed(futures):
+            # result() re-raises any exception the thread threw, which lets step()
+            # catch it and park the job as `failed` — same behaviour as before.
+            role, verdict = future.result()
+            verdicts[role] = verdict
+            print(f"[{job['id']}] reviewer-{role}: {verdict}", flush=True)
+
     summary = ", ".join(f"{k}={v}" for k, v in verdicts.items())
     if all(v == "PASS" for v in verdicts.values()):
         finish_ready(ctx, job, summary)
