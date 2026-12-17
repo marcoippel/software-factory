@@ -61,7 +61,36 @@ Then, in the project: fill in `factory/checks.py` (build, test, format), have `C
 4. The factory builds, runs `checks.py`, lets the reviewers look and opens a **draft PR**. You review and merge.
 5. If a question comes up (`factory:needs-info`), answer it and add `factory:answered`.
 
-`python3 <plugin>/bin/factory status` shows all jobs.
+`python3 <plugin>/bin/factory status` shows all jobs. `python3 <plugin>/bin/factory dashboard` shows them on a live web board (see below).
+
+## Dashboard: a live board of all jobs
+
+`factory dashboard` starts a small web server (Python standard library only, nothing to install). Open the URL it prints. You see a Kanban board with one column per job state. Click a card to see the job's timeline, the result of every round (build summary, gate verdict, PASS/CHANGES per reviewer) and the raw agent logs. The page refreshes itself every 10 seconds and shows "offline" when the server is gone.
+
+```bash
+python3 <plugin>/bin/factory dashboard                 # http://127.0.0.1:8000/
+python3 <plugin>/bin/factory dashboard --port 9000     # another port (0 = any free port)
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--port` | `8000` | Port to listen on. |
+| `--host` | `127.0.0.1` | Address to listen on. The default only accepts connections from this machine. |
+
+Stop it with Ctrl+C. The dashboard only reads: it never changes a job and has no buttons that do.
+
+In Kubernetes, run it inside a factory pod (in the repo checkout on the PVC, like every `factory` command) and forward the port to your laptop:
+
+```bash
+kubectl exec -n software-factory <pod> -- sh -c 'cd /workspace/repo && python3 /app/plugins/software-factory/bin/factory dashboard'
+kubectl port-forward -n software-factory <pod> 8000:8000    # then open http://localhost:8000/
+```
+
+`kubectl port-forward` reaches the pod's own loopback address, so the default `--host 127.0.0.1` works there.
+
+> **Warning: there is no login.** Anyone who can reach the port can read every job, including issue text and agent logs. Keep the default `--host 127.0.0.1` and use `kubectl port-forward` or an SSH tunnel. Only use `--host 0.0.0.0` on a network you trust.
+
+On loopback the server only answers requests whose `Host` header is `localhost`, `127.0.0.1` or `[::1]`. That stops another web site in your browser from reading the board through a trick DNS name (DNS rebinding).
 
 ## Scorers: a grade for every finished job
 
@@ -99,6 +128,7 @@ Good to know:
 | Harness adapter | `adapters/harness/` | Starts one agent with one AI tool (now: Claude Code; Codex is a stub). |
 | Platform adapter | `adapters/platform/` | Issues, labels, PRs (now: GitHub; Azure DevOps is a stub). |
 | Profile | `profiles/<name>/` | Checks, checklists and protected paths per technology (now: `dotnet`). |
+| Dashboard | `dashboard/dashboard.html` | The page `factory dashboard` serves: a read-only, live board of the jobs. |
 | Project config | `factory/factory.yaml`, `factory/checks.py` | Everything that differs per project or customer. |
 
 A customer with a different tool or platform? Put your own adapter in `factory/adapters/<kind>/<name>.<ext>` and change one line in `factory.yaml`. See `plugins/software-factory/adapters/README.md`.
