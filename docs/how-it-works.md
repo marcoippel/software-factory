@@ -193,7 +193,7 @@ flowchart LR
 | The bridge to the AI tool | `plugins/software-factory/adapters/harness/claude-code.py` |
 | The bridge to GitHub | `plugins/software-factory/adapters/platform/github.py` |
 | Defaults for models, tools and labels | `plugins/software-factory/templates/factory.yaml` |
-| The server entry points | `webhook_receiver.py`, `plugins/software-factory/bin/factory-entrypoint`, `Dockerfile` |
+| The server entry points | `webhook_receiver.py`, `plugins/software-factory/bin/factory-entrypoint`, `Dockerfile`, and for the dashboard `Dockerfile.dashboard` with `plugins/software-factory/bin/dashboard-entrypoint` |
 | An end-to-end test with fake agents | `tests/e2e.py` |
 
 More background and open items are in [DESIGN.md](../DESIGN.md).

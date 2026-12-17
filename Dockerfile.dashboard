@@ -1,0 +1,59 @@
+# Dockerfile.dashboard: a small image that only runs `factory dashboard`.
+#
+# Why a second image?
+#   The main Dockerfile is the RUNNER. It is big (Node, the claude CLI, the .NET SDK, gh)
+#   because it must build code and talk to AI agents and GitHub. The dashboard only READS
+#   the job files and serves a web page. It needs none of that. A separate small image
+#   means: faster to pull, much less to attack, and no secrets inside.
+#
+# What goes in this image (and why):
+#   - python3 + pyyaml : bin/factory is a Python script, and it reads factory/factory.yaml
+#   - git              : the factory finds the repo with `git rev-parse --show-toplevel`
+#   - plugin files     : /app/plugins/software-factory (bin/factory + dashboard/)
+#
+# What is NOT in it, on purpose: gh, claude, .NET, and any token. The dashboard never
+# calls GitHub or an AI. Do not give this container GH_TOKEN or a Claude token.
+#
+# Where do the jobs come from?
+#   From the same volume (PVC) the runner writes to. Mount it at /workspace. Mount it
+#   READ-ONLY (`readOnly: true` in Kubernetes, `:ro` in Docker): the dashboard never writes,
+#   and the mount then guarantees it. The checkout is expected at /workspace/repo
+#   (change it with the REPO_DIR variable).
+#
+# Safe by default: no login, so it listens on 127.0.0.1 only. See bin/dashboard-entrypoint
+# for how to reach it (kubectl port-forward, or DASHBOARD_HOST=0.0.0.0 with docker run).
+#
+# Build and run (from the repo root):
+#   docker build -f Dockerfile.dashboard -t factory-dashboard .
+#   docker run --rm -p 127.0.0.1:8000:8000 -e DASHBOARD_HOST=0.0.0.0 \
+#       -v <path-to-repo-with-factory-jobs>:/workspace/repo:ro factory-dashboard
+
+FROM debian:bookworm-slim
+
+# python3-yaml is the Debian package for pyyaml. It saves us pip, and so a whole layer.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git \
+        python3 \
+        python3-yaml \
+    && rm -rf /var/lib/apt/lists/*
+
+# The plugin carries bin/factory, bin/dashboard-entrypoint and dashboard/.
+# The orchestrator finds itself relative to bin/factory, so this location is enough.
+COPY plugins/software-factory /app/plugins/software-factory
+
+# The volume is owned by another user (the runner wrote it), and git refuses to work in a
+# folder it does not trust. `--system` writes to /etc/gitconfig, so it also holds for the
+# non-root user below (a --global config would sit in root's home, which that user cannot use).
+RUN git config --system --add safe.directory '*'
+
+# Do not run as root: a web server that reads files has no need for it.
+# 10001 is an arbitrary high number that no real user on a host uses. Keep it numeric:
+# Kubernetes can only check "runAsNonRoot" when it sees a number.
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin dashboard
+USER 10001
+
+WORKDIR /workspace
+EXPOSE 8000
+
+# `sh` runs the script, so the executable bit does not matter (same trick as the main image).
+CMD ["sh", "/app/plugins/software-factory/bin/dashboard-entrypoint"]

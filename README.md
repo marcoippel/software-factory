@@ -88,6 +88,24 @@ kubectl port-forward -n software-factory <pod> 8000:8000    # then open http://l
 
 `kubectl port-forward` reaches the pod's own loopback address, so the default `--host 127.0.0.1` works there.
 
+### Its own small image: `Dockerfile.dashboard`
+
+You do not have to exec into a runner pod. `Dockerfile.dashboard` builds a small image that only runs the dashboard: Python, git and pyyaml, no Node, no `claude`, no .NET and no `gh`. It needs no token at all, so do not give it one. It runs as a non-root user.
+
+```bash
+docker build -f Dockerfile.dashboard -t factory-dashboard .
+docker run --rm -p 127.0.0.1:8000:8000 -e DASHBOARD_HOST=0.0.0.0 \
+    -v /path/to/the/repo/checkout:/workspace/repo:ro factory-dashboard
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REPO_DIR` | `/workspace/repo` | The checkout that holds `factory/factory.yaml` and `factory/jobs/`. The container stops with a clear message when it is not there. |
+| `DASHBOARD_HOST` | `127.0.0.1` | Address to listen on. Plain `docker run -p` needs `0.0.0.0` (publish the port on `127.0.0.1` only, as above). `kubectl port-forward` works with the default. |
+| `DASHBOARD_PORT` | `8000` | Port to listen on. |
+
+In Kubernetes, mount the same PVC the runner uses at `/workspace` with `readOnly: true`. The dashboard never writes, and a read-only mount makes sure of it. Reach it with `kubectl port-forward deploy/<dashboard> 8000:8000`. Do not put it behind a public Service or Ingress: there is no login.
+
 > **Warning: there is no login.** Anyone who can reach the port can read every job, including issue text and agent logs. Keep the default `--host 127.0.0.1` and use `kubectl port-forward` or an SSH tunnel. Only use `--host 0.0.0.0` on a network you trust.
 
 On loopback the server only answers requests whose `Host` header is `localhost`, `127.0.0.1` or `[::1]`. That stops another web site in your browser from reading the board through a trick DNS name (DNS rebinding).
