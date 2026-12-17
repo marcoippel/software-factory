@@ -128,7 +128,7 @@ Good to know:
 | Harness adapter | `adapters/harness/` | Starts one agent with one AI tool (now: Claude Code; Codex is a stub). |
 | Platform adapter | `adapters/platform/` | Issues, labels, PRs (now: GitHub; Azure DevOps is a stub). |
 | Profile | `profiles/<name>/` | Checks, checklists and protected paths per technology (now: `dotnet`). |
-| Dashboard | `dashboard/dashboard.html` | The page `factory dashboard` serves: a read-only, live board of the jobs. |
+| Dashboard | `dashboard/dashboard.py`, `dashboard/dashboard.html` | The read-only web server and page behind `factory dashboard`. Its own file, so the orchestrator stays free of web code. |
 | Project config | `factory/factory.yaml`, `factory/checks.py` | Everything that differs per project or customer. |
 
 A customer with a different tool or platform? Put your own adapter in `factory/adapters/<kind>/<name>.<ext>` and change one line in `factory.yaml`. See `plugins/software-factory/adapters/README.md`.
