@@ -1,12 +1,13 @@
-"""factory dashboard: a small, read-only web page that shows every job on a Kanban board.
+"""dashboard.py: a small, read-only web page that shows every job on a Kanban board.
 
-Why this is its own file: bin/factory is the orchestrator. It drives agents and owns the job
-state. A web server (URL checks, headers, a thread per request) is a different job, so it lives
-here. The orchestrator only calls serve() from its `dashboard` command.
+This is a program of its own. Start it with:
+    python3 dashboard.py [--jobs factory/jobs] [--host 127.0.0.1] [--port 8000]
+It is NOT a command of the orchestrator (bin/factory), and the orchestrator does not know it
+exists. The two share only one thing: the job files on disk (factory/jobs/<id>/...). We read
+them and never write them. That also means a bug in here can never break `factory run`.
 
-The two files stay loosely coupled on purpose. This file does NOT import the orchestrator.
-It gets what it needs as plain arguments: the jobs folder and the list of states (columns).
-That also means a bug in here can never break `factory run`.
+It uses only the Python standard library: no pyyaml, no git, nothing to install. That is why
+Dockerfile.dashboard can be so small.
 
 How to read this file (top to bottom):
   1. Rules for names from the URL (regexes) and DashError, the "bad request" signal.
@@ -14,7 +15,7 @@ How to read this file (top to bottom):
      They do all the work and hold all the path checks, so the safety rules live in one place.
   3. DashboardHandler: the request handler. It routes a URL to a read function and adds headers.
   4. DashboardServer: the server itself (one thread per request).
-  5. serve(): the entry point. It starts the server and blocks until Ctrl+C.
+  5. serve() starts the server and blocks until Ctrl+C. main() reads the command line and calls it.
 
 Safety, in short. There is no login, so anyone who can reach the port can read the jobs.
   - The server listens on 127.0.0.1 by default (only this machine can connect).
@@ -26,6 +27,7 @@ Safety, in short. There is no login, so anyone who can reach the port can read t
 """
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import http.server
 import ipaddress
@@ -37,6 +39,13 @@ import signal
 import socket
 import sys
 import urllib.parse
+
+
+# The columns of the board, in the order of the orchestrator's state machine. We keep our own
+# copy because this file may not import the orchestrator. If a state is added to TRANSITIONS in
+# bin/factory, add it here too: tests/e2e.py compares the two lists and fails when they differ.
+DASH_STATES = ["new", "intake", "needs_info", "spec", "spec_review", "build", "gate", "review",
+               "ready", "needs_human", "rejected", "failed"]
 
 
 def _now() -> str:
@@ -146,7 +155,8 @@ def dash_jobs(jobs: pathlib.Path, states: list) -> dict:
     """The reply of GET /api/jobs: all states (in state-machine order), the time and every job.
 
     The server sends the list of states, so the page never keeps its own copy that could
-    drift from TRANSITIONS. Folders with a strange name or a broken job.json are skipped.
+    drift from the server (DASH_STATES is that one copy). Folders with a strange name or a
+    broken job.json are skipped.
     """
     cards = []   # not called "jobs": that name is the folder we read from
     if jobs.is_dir():
@@ -354,7 +364,7 @@ class DashboardServer6(DashboardServer):
 
 
 def serve(jobs: pathlib.Path, states: list, page_file: pathlib.Path, host: str, port: int) -> None:
-    """Serve the board until Ctrl+C. Called by `factory dashboard`.
+    """Serve the board until Ctrl+C. Called by main().
 
     In:  the jobs folder (factory/jobs), the state names in column order, the HTML page file,
          and where to listen. port 0 means "any free port".
@@ -384,9 +394,44 @@ def serve(jobs: pathlib.Path, states: list, page_file: pathlib.Path, host: str, 
     # which would kill the process at once. Treat it like Ctrl+C, so we still close cleanly.
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    # In a container this program is process 1, and process 1 ignores SIGTERM unless it has a
+    # handler. `docker stop` and Kubernetes send SIGTERM, so without this line they would wait
+    # 10 to 30 seconds and then kill us. Treat it like Ctrl+C: stop cleanly, at once.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("dashboard: stopped", flush=True)
     finally:
         server.server_close()
+
+
+def main() -> None:
+    """Read the command line (and environment variables) and start the board.
+
+    Every option can also be set with an environment variable. That is how the container
+    image (Dockerfile.dashboard) is configured, with no wrapper script:
+      --jobs  / JOBS_DIR        the folder with one sub-folder per job   (default factory/jobs)
+      --host  / DASHBOARD_HOST  the address to listen on                  (default 127.0.0.1)
+      --port  / DASHBOARD_PORT  the port to listen on, 0 = any free port  (default 8000)
+    Exits with a clear message when the jobs folder does not exist: in a container that
+    almost always means the volume with the jobs is not mounted.
+    """
+    ap = argparse.ArgumentParser(description="Read-only web board of the factory jobs.")
+    ap.add_argument("--jobs", default=os.environ.get("JOBS_DIR", "factory/jobs"),
+                    help="folder that holds the job folders (default factory/jobs)")
+    # Loopback by default: only this machine can connect. There is no login (see the README).
+    ap.add_argument("--host", default=os.environ.get("DASHBOARD_HOST", "127.0.0.1"),
+                    help="address to listen on (default 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("DASHBOARD_PORT", "8000")),
+                    help="port to listen on (0 = any free port)")
+    a = ap.parse_args()
+    jobs = pathlib.Path(a.jobs)
+    if not jobs.is_dir():
+        sys.exit(f"dashboard: jobs folder not found: {jobs} (is the volume with the jobs mounted?)")
+    # The page sits next to this file, wherever the file is installed.
+    serve(jobs, DASH_STATES, pathlib.Path(__file__).with_name("dashboard.html"), a.host, a.port)
+
+
+if __name__ == "__main__":
+    main()

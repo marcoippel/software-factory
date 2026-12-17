@@ -3,7 +3,8 @@
 
 Three issues: happy path, failing checks, and a change to a protected path.
 After they finish, the scorers (judge agents) must have graded each one, without changing its state.
-At the end the read-only dashboard is started on a free port and checked over HTTP.
+At the end the read-only dashboard (its own program, dashboard.py) is started on a free port
+and checked over HTTP.
 
 How the test works, in short:
   1. Build a throw-away git project in a temp folder, with a "bare" repo as its origin
@@ -28,6 +29,8 @@ import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 FACTORY = HERE.parent / "plugins/software-factory/bin/factory"  # the script under test
+# The dashboard is a separate program. The orchestrator does not know it, so we start it by its own path.
+DASHBOARD = HERE.parent / "plugins/software-factory/dashboard/dashboard.py"
 
 
 def run(*cmd, cwd=None, check=True, **kw):
@@ -197,7 +200,7 @@ def test(t):
 
 
 def test_dashboard(proj):
-    """Start `factory dashboard --port 0` in the finished test project and poke at it over HTTP.
+    """Start dashboard.py (--port 0) on the finished test project's jobs and poke at it over HTTP.
 
     Checks: the page and its security headers, the job list, one job's details, one log,
     path-traversal attempts (must give 400/404), a wrong Host header (400), a broken job.json
@@ -209,10 +212,16 @@ def test_dashboard(proj):
     (proj / "factory/jobs/099-broken").mkdir()
     (proj / "factory/jobs/099-broken/job.json").write_text("{not json")
 
+    # A missing jobs folder (in a container: the volume is not mounted) must stop at once with a clear message.
+    r = run(sys.executable, DASHBOARD, "--jobs", str(proj / "no-such-folder"), "--port", "0", check=False)
+    if r.returncode == 0 or "jobs folder not found" not in (r.stderr or ""):
+        sys.exit(f"FAIL: dashboard with a missing jobs folder: exit {r.returncode} {r.stderr!r}")
+    print("ok   dashboard refuses a missing jobs folder with a clear message")
+
     # On Windows the child gets its own process group, so we can send it Ctrl+Break
     # without hitting this test process. On Linux/macOS we send SIGINT (= Ctrl+C).
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    proc = subprocess.Popen([sys.executable, str(FACTORY), "dashboard", "--port", "0"], cwd=proj,
+    proc = subprocess.Popen([sys.executable, str(DASHBOARD), "--jobs", str(proj / "factory/jobs"), "--port", "0"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                             creationflags=flags)
     try:
@@ -245,8 +254,14 @@ def test_dashboard(proj):
         # The job list: the three jobs (the broken one skipped) and all twelve states in order.
         st, _, body = get("/api/jobs")
         data = json.loads(body)
-        want_states = ["new", "intake", "needs_info", "spec", "spec_review", "build", "gate", "review",
-                       "ready", "needs_human", "rejected", "failed"]
+        # The dashboard keeps its own copy of the state names (it may not import the orchestrator).
+        # Read the real list from bin/factory, so the two cannot drift apart unnoticed.
+        # Loading bin/factory only defines things; main() runs only when it is started as a script.
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("factory_under_test", str(FACTORY))
+        orchestrator = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(orchestrator)
+        want_states = list(orchestrator.TRANSITIONS)
         if st != 200 or data["states"] != want_states or not data.get("generated"):
             sys.exit(f"FAIL: /api/jobs states: {st} {data.get('states')}")
         ids = [j["id"] for j in data["jobs"]]

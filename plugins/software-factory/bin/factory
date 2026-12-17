@@ -10,7 +10,6 @@ Commands:
   factory run [ISSUE]     drive all labelled issues (or one) as far as possible
   factory status          show all jobs (with their score, when they have one)
   factory score [ISSUE]   show what the scorers said; with --run, judge the job now
-  factory dashboard       read-only web board of all jobs (--port 8000, --host 127.0.0.1)
 
 How to read this file (top to bottom):
   1. Config and the state machine (TRANSITIONS, DEFAULTS)
@@ -22,9 +21,7 @@ How to read this file (top to bottom):
   6. Stations: do_intake, do_spec, do_build, do_gate, do_review
   7. Scorers: a judge agent grades a finished job against a rubric (after the stations, outside the flow)
   8. step() / drive(): the loop that moves a job through the stations
-  9. Commands: run, status, score, dashboard, init
-    (`dashboard` only loads dashboard/dashboard.py, the read-only web board; the web server
-    is not part of this file)
+  9. Commands: run, status, score, init
 
 The happy path, as job states:
   new -> intake -> spec -> spec_review -> build -> gate -> review -> ready
@@ -40,7 +37,6 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import fnmatch
-import importlib.util
 import json
 import os
 import pathlib
@@ -971,26 +967,6 @@ def cmd_score(args):
                 print(f"    {why[:140]}\n    -> factory/jobs/{j['id']}/{r['file']}" if why else f"    -> factory/jobs/{j['id']}/{r['file']}")
 
 
-def cmd_dashboard(args):
-    """factory dashboard [--port 8000] [--host 127.0.0.1]: serve the read-only job board.
-
-    The web server itself lives in dashboard/dashboard.py, not in this file: this script drives
-    agents and owns the job state, and a web server is a different job. We load that file only
-    here, so a problem in it can never break `factory run`. We hand it plain values (the jobs
-    folder and the state names) and it does not import anything from this script.
-    Exits with a message when dashboard.py is missing or the port cannot be opened.
-    """
-    ctx = Ctx(repo_root())
-    module_file = PLUGIN / "dashboard/dashboard.py"
-    if not module_file.is_file():
-        sys.exit(f"dashboard code not found: {module_file}")
-    # bin/factory has no .py extension and dashboard/ is no package, so load the file by path.
-    spec = importlib.util.spec_from_file_location("factory_dashboard", module_file)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.serve(ctx.jobs, list(TRANSITIONS), PLUGIN / "dashboard/dashboard.html", args.host, args.port)
-
-
 def cmd_init(args):
     """factory init: set up factory/ in a project from a profile. Never overwrites existing files."""
     root = repo_root()
@@ -1049,11 +1025,6 @@ def main():
     sc.add_argument("issue", nargs="?", type=int)
     sc.add_argument("--run", action="store_true", help="judge the job now (replaces stored grades)")
     sc.set_defaults(fn=cmd_score)
-    d = sub.add_parser("dashboard", help="read-only web board of all jobs")
-    d.add_argument("--port", type=int, default=8000, help="port to listen on (0 = any free port)")
-    # Loopback by default: only this machine can connect. There is no login (see README).
-    d.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
-    d.set_defaults(fn=cmd_dashboard)
     a = ap.parse_args()
     a.fn(a)
 
