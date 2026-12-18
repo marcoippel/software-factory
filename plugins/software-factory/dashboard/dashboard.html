@@ -96,8 +96,11 @@ let openId = null;
  * tag:      element name, e.g. "div".
  * attrs:    plain attributes; "class" sets the CSS class, keys starting with "on" add an event listener.
  * children: strings (always added as TEXT nodes, so "<b>" stays the four characters "<b>"),
- *           nodes, null (skipped) or arrays of those.
+ *           nodes, null (skipped) or arrays of those (also arrays inside arrays).
  * This is the only way this page makes elements, which is why we never need innerHTML.
+ * We flatten arrays all the way down (flat(Infinity)). A plain flat() only goes one level
+ * deep, and a deeper array would be turned into text like "[object HTMLSpanElement]".
+ * The "Reviews:" line in renderDetail() passes such a nested array.
  */
 function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
@@ -105,7 +108,7 @@ function el(tag, attrs, ...children) {
     if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
     else node.setAttribute(k, v);
   }
-  for (const c of children.flat()) {
+  for (const c of children.flat(Infinity)) {
     if (c === null || c === undefined) continue;
     node.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   }
@@ -169,7 +172,8 @@ function card(job) {
                     onkeydown: e => { if (e.key === "Enter") open(); }},
     el("div", {class: "meta"}, "#" + job.issue),
     el("div", {class: "title"}, job.title),
-    el("div", {class: "meta"}, riskBadge(job.risk), "round " + job.round, prLink(job.pr)));
+    // "round N" gets its own <span>: see the note in renderDetail() about text in a flex row.
+    el("div", {class: "meta"}, riskBadge(job.risk), el("span", {}, "round " + job.round), prLink(job.pr)));
 }
 
 /** Open the side panel for one job and load its details. */
@@ -222,13 +226,21 @@ function renderDetail(d) {
     const btn = el("button", {class: "log", onclick: () => showLog(d.id, name)}, "show log " + name);
     return el("div", {}, btn, shown.get(name) || null);
   }) : [el("p", {class: "note"}, "no logs yet")];
+  // `rounds` and `logs` are ARRAYS of elements, so we spread them ("...rounds").
+  // Unlike el(), replaceChildren() does not flatten arrays: it turns an array into
+  // text, and the panel would show "[object HTMLDivElement]" (issue #20).
+  //
+  // The .meta line is a flex row with a gap. Text that sits directly next to other
+  // text becomes ONE flex item, so the gap would not separate it ("round 0no spec yet").
+  // That is why every text part gets its own <span>.
   document.getElementById("detail-body").replaceChildren(
     el("h2", {}, "#" + d.issue + " " + d.title),
-    el("div", {class: "meta"}, d.state, riskBadge(d.risk), "round " + d.round, prLink(d.pr),
-       d.has_spec ? "spec written" : "no spec yet"),
+    el("div", {class: "meta"}, el("span", {}, d.state), riskBadge(d.risk),
+       el("span", {}, "round " + d.round), prLink(d.pr),
+       el("span", {}, d.has_spec ? "spec written" : "no spec yet")),
     el("h3", {}, "Timeline"), timeline,
-    el("h3", {}, "Rounds"), rounds,
-    el("h3", {}, "Logs"), logs);
+    el("h3", {}, "Rounds"), ...rounds,
+    el("h3", {}, "Logs"), ...logs);
 }
 
 /** Fetch one log and show it in a scrollable <pre> under its button (as text, never HTML). */
