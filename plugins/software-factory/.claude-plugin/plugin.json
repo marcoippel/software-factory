@@ -1,6 +1,6 @@
 {
   "name": "software-factory",
-  "version": "0.3.0",
+  "version": "0.2.2",
   "description": "Issue-to-draft-PR software factory: intake, Spec Kit spec, build, deterministic gates, review. Harness- and platform-agnostic via adapters.",
   "keywords": ["software-factory", "spec-kit", "agents", "pull-request"]
 }
