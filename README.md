@@ -67,7 +67,7 @@ Then, in the project: fill in `factory/checks.py` (build, test, format), have `C
 
 ## Dashboard: a live board of all jobs
 
-`dashboard.py` is a small web server of its own (Python standard library only, nothing to install). It is not part of the orchestrator: the orchestrator does not know it, and the two share only the job files on disk, which the dashboard only reads. Open the URL it prints. You see a Kanban board with one column per job state. Click a card to see the job's timeline, the result of every round (build summary, gate verdict, PASS/CHANGES per reviewer) and the agent logs. The build summary is rendered as markdown; a log opens and closes with its button and can be shown raw or as a markdown preview. The page refreshes itself every 10 seconds and shows "offline" when the server is gone.
+`dashboard.py` is a small web server of its own (Python standard library only, nothing to install). It is not part of the orchestrator: the orchestrator does not know it, and the two share only the job files on disk, which the dashboard only reads. Open the URL it prints. You see a Kanban board with one column per job state. Click a card to see the job's timeline, the result of every round (build summary, gate verdict, PASS/CHANGES per reviewer) and the agent logs. The build summary is rendered as markdown; a log opens and closes with its button and can be shown raw or as a markdown preview. A Scores section shows each scorer's grade (its `LABEL:` value) next to its name; open it to read the scorer's explanation from `scores/<scorer>.md`, also as markdown or raw. The page refreshes itself every 10 seconds and shows "offline" when the server is gone.
 
 ```bash
 cd <your-project>                                       # the folder that holds factory/jobs
