@@ -13,6 +13,9 @@ Contract (see adapters/README.md). Subcommands:
   label <n> add|remove <name>
   pr-create <branch> <base> <title> <body-file>   create a DRAFT pull request, print its URL
   pr-comment <pr-url> <file>
+  pr-auto-merge <pr-url>               mark the draft PR ready and turn on GitHub auto-merge (squash).
+                                       Only called when the project set `auto_merge: low` and the
+                                       job is low risk. GitHub merges once the required checks pass.
   pr-feedback <pr-url>                 JSON list [{author,created_at,kind,body,path?}] of everything
                                        people wrote on the PR: conversation comments (kind "comment"),
                                        review bodies ("review") and inline review comments
@@ -109,11 +112,21 @@ def main(argv):
         else:
             sys.exit("label: add|remove")
     elif cmd == "pr-create":
-        # Always a DRAFT: a human has to mark it ready and merge it. The factory never merges.
+        # Always a DRAFT: a human has to mark it ready and merge it. The factory never merges
+        # itself. The one opt-in exception is pr-auto-merge below (GitHub merges, not us).
         # gh prints the PR URL on stdout; the orchestrator keeps the last line.
         gh("pr", "create", "--draft", "--head", a[0], "--base", a[1], "--title", a[2], "--body-file", a[3])
     elif cmd == "pr-comment":
         gh("pr", "comment", a[0], "--body-file", a[1], quiet=True)
+    elif cmd == "pr-auto-merge":
+        # GitHub cannot auto-merge a draft PR, so first mark it "ready for review".
+        # The project opted in with `auto_merge: low`; that counts as consent for this step.
+        gh("pr", "ready", a[0], quiet=True)
+        # --auto: GitHub waits for the required checks, then merges. A human can turn it off
+        # on the PR. Careful: on a repo WITHOUT required checks GitHub may merge right away.
+        # If "Allow auto-merge" is off in the repo settings, gh fails and we exit with its code;
+        # the orchestrator then asks the human to merge by hand.
+        gh("pr", "merge", a[0], "--auto", "--squash", quiet=True)
     elif cmd == "pr-feedback":
         # Our own JSON (not gh's), so the orchestrator gets the same shape on every platform.
         print(json.dumps(pr_feedback(a[0])))

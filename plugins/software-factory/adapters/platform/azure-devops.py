@@ -3,6 +3,9 @@
 
 Implement the same subcommands as github.py using `az boards` / `az repos pr`
 (work items instead of issues, tags instead of labels, PRs with --draft).
+`pr-auto-merge` is not supported yet either. Because this stub exits 2 for every
+subcommand, a project with `auto_merge: low` still reaches "ready"; the orchestrator
+then tells the human to merge by hand.
 """
 import sys
 
