@@ -193,9 +193,13 @@ class Ctx:
 
         A missing or misconfigured adapter is logged but never raises — a failed
         notification must never kill a job or block the pipeline.
+        That also covers an adapter that cannot be started at all (OSError) and an
+        adapter that hangs: after 30 seconds we give up and only print a warning.
+        The adapter's exit code is ignored.
 
         Args:
-            event:  one of "ready", "needs_human", "failed"
+            event:  one of "ready", "spec_ready", "needs_human", "failed".
+                    "spec_ready" means: a spec waits for a human to approve it.
             job:    the current job dict (id, issue, title, pr)
             detail: a short summary line, e.g. reviewer verdicts or an error snippet
         """
@@ -210,9 +214,19 @@ class Ctx:
         pr = job.get("pr") or "-"
         # detail may contain spaces so we pass it as a single argument; the adapter
         # receives it as argv[5] and may format it however it likes.
-        sh([*script_cmd(adapter), event, job["id"], str(job["issue"]),
-            job["title"], pr, detail or "-"],
-           cwd=self.root, check=False)
+        # check=False: a non-zero exit is not our problem. But sh() still raises in
+        # two cases, so we catch them here:
+        #   OSError      - the adapter could not be started (e.g. not executable).
+        #   RuntimeError - the timeout below ran out (sh() turns a timeout into this).
+        # Why a timeout at all? notify() is also called in the middle of the pipeline
+        # (spec_ready). A hanging adapter would otherwise stall every job forever.
+        # 30 seconds is a guess: room for one HTTP call, short enough not to hurt.
+        try:
+            sh([*script_cmd(adapter), event, job["id"], str(job["issue"]),
+                job["title"], pr, detail or "-"],
+               cwd=self.root, check=False, timeout=30)
+        except (OSError, RuntimeError) as e:
+            print(f"notify: adapter '{name}' failed for '{event}': {e}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- jobs
@@ -453,7 +467,13 @@ def do_intake(ctx: Ctx, job):
 
 
 def do_spec(ctx: Ctx, job):
-    """Spec-writer agent writes spec/plan/tasks; we post it on the issue and wait for sign-off."""
+    """Spec-writer agent writes spec/plan/tasks; we post it on the issue and wait for sign-off.
+
+    When sign-off is needed, we also send the "spec_ready" notification, so the
+    human hears that a spec waits for them. When it is not needed, nothing is sent:
+    the job continues to build by itself. Errors from the agent or the platform raise
+    (drive() then parks the job as failed); a failing notification never raises.
+    """
     wt = ensure_worktree(ctx, job)
     text = run_agent(ctx, job, "spec-writer", "spec.md", wt)
     commit_if_dirty(wt, f"factory: spec for #{job['issue']}")
@@ -466,6 +486,17 @@ def do_spec(ctx: Ctx, job):
     if need:
         label(ctx, job, "add", ctx.labels["spec_review"])
     move(ctx, job, "spec_review", "sign-off required" if need else "no sign-off needed")
+    if need:
+        # Why here, and not in step()? do_spec runs once per spec. The spec_review
+        # branch of step() runs again on every `factory run` while the job waits,
+        # so a call there would send the same message again and again.
+        # Why after move()? The new state is saved first. If we crash in between,
+        # the human gets no message (the comment and label are still on the issue),
+        # but they never get the message twice.
+        # There is no issue URL in the job, so we name the issue by its number.
+        ctx.notify("spec_ready", job,
+                   f"risk={job['risk']} · issue #{job['issue']} · "
+                   f"add label {ctx.labels['approved']} to start the build")
 
 
 def signoff_needed(ctx: Ctx, job) -> bool:
