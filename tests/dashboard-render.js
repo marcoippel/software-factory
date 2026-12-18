@@ -14,12 +14,19 @@
   global scope (think of it as a fresh browser tab), and we fill that scope
   with our fake document, fetch() and setInterval().
 
+  Issue #26 added a markdown renderer (build report, log Preview) and a log
+  button that opens AND closes. Untrusted text must still never become HTML,
+  so the fixtures hold script tags, <img onerror> and javascript:/data: links,
+  and the snapshot reports every tag, link and "on..." attribute in the panel.
+
   Reading guide:
     1. Fake DOM: FakeNode, FakeText, FakeElement and the fake document.
     2. Fake network: fetch() answers from fixed test data and records every URL.
-    3. Fixtures: one job WITH a round and a log, one job WITHOUT either.
-    4. main(): load the page script, render both jobs, click the log button,
-       and print one JSON object.
+       Each log name has its own text: one plain log, one markdown log.
+    3. Fixtures: one job WITH a (markdown) round and two logs, one job WITHOUT either.
+    4. main(): load the page script, render both jobs, then click like a user:
+       open a log, open a second one, switch Preview/Raw, redraw in between,
+       and close a log again. Print one JSON object with a snapshot of each step.
 
   On any error we print it to stderr and exit 1, so e2e.py fails loudly.
 */
@@ -85,8 +92,7 @@ class FakeElement extends FakeNode {
 
   /**
    * Add a child at the end. A node can only have one parent, so we first take
-   * it away from its old parent. The browser does the same; the page relies on
-   * it when it moves an open log's <pre> into a freshly drawn panel.
+   * it away from its old parent. The browser does the same, so we copy it.
    */
   appendChild(node) {
     if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
@@ -153,8 +159,21 @@ const document = {
 
 // Every URL the page fetched, in order. The test checks the log button's request.
 const fetched = [];
-// The text our fake server returns for any log.
+// A plain log: no markdown at all, so it must open in Raw.
 const LOG_TEXT = "LOG LINE one\nLOG LINE two";
+// A markdown log: it must open in Preview. It also carries HTML and bad links,
+// which must stay text in BOTH views.
+const MD_LOG = [
+  "# Log title",
+  "",
+  "- step **one**",
+  "- step `two`",
+  "",
+  "<script>alert(1)</script> and <img src=x onerror=alert(1)>",
+  "[good](https://example.invalid/log) [evil](javascript:alert(1))",
+].join("\n");
+// The text per log name. An unknown name gets LOG_TEXT.
+const LOGS = {"builder-round1.log": LOG_TEXT, "report.md.log": MD_LOG};
 
 /** The board data the page loads on start-up. One card, so card() is checked too. */
 const BOARD = {
@@ -164,11 +183,13 @@ const BOARD = {
 
 /**
  * Fake fetch(): answers right away with fixed data. It always says "ok".
- * Logs get LOG_TEXT, the job list gets BOARD, anything else gets {}.
+ * Logs get their text from LOGS (by the last part of the URL), the job list
+ * gets BOARD, anything else gets {}.
  */
 function fakeFetch(url) {
   fetched.push(url);
-  const body = url.includes("/logs/") ? LOG_TEXT : url === "/api/jobs" ? BOARD : {};
+  const logName = url.includes("/logs/") ? decodeURIComponent(url.split("/logs/")[1]) : null;
+  const body = logName !== null ? (LOGS[logName] || LOG_TEXT) : url === "/api/jobs" ? BOARD : {};
   return Promise.resolve({
     ok: true,
     status: 200,
@@ -179,13 +200,39 @@ function fakeFetch(url) {
 
 // ---------------------------------------------------------------- 3. Fixtures
 
-// A job WITH one round (gate, review, build report) and one log.
+// A build report in markdown, like the builder writes. Besides the normal parts
+// (headings, bold, lists, code) it holds attacks that must stay plain text:
+// HTML tags, and links to javascript: and data: URLs. "Built it." is kept so the
+// older check for the report text still holds.
+const BUILD_MD = [
+  "# Build report",
+  "",
+  "## What I did",
+  "Built it. With **bold words** and `code span` here.",
+  "",
+  "1. first step",
+  "2. second step",
+  "",
+  "- bullet one",
+  "- bullet two",
+  "",
+  "```",
+  "<script>alert(1)</script>",
+  "```",
+  "",
+  "Raw HTML: <img src=x onerror=alert(1)>",
+  "",
+  "[ok](https://example.invalid/ok) [bad](javascript:alert(1)) [bad2](data:text/html,x)",
+].join("\n");
+
+// A job WITH one round (gate, review, markdown build report) and two logs:
+// a plain one and a markdown one.
 const WITH = {
   id: "001-with", issue: 1, title: "With rounds", state: "ready", risk: "low", round: 1,
   pr: "https://example.invalid/pr/1", has_spec: true,
   history: [{from: "new", to: "ready", at: "2026-01-01T00:00:00Z", note: "done"}],
-  rounds: [{round: 1, gate: "PASS", reviews: {code: "PASS"}, build: "Built it."}],
-  logs: ["builder-round1.log"],
+  rounds: [{round: 1, gate: "PASS", reviews: {code: "PASS"}, build: BUILD_MD}],
+  logs: ["builder-round1.log", "report.md.log"],
 };
 
 // A job WITHOUT rounds and logs, like job #19 in the issue (rejected, no spec).
@@ -200,15 +247,34 @@ const WITHOUT = {
 // ---------------------------------------------------------------- 4. main
 
 /**
- * Describe the panel as it is now: its full text, the meta line's children,
- * the log buttons and the number of round boxes. Plain data, so it fits in JSON.
+ * Describe the panel as it is now, as plain data (so it fits in JSON):
+ *   text        all visible text;            meta      the line under the title;
+ *   logButtons  the show/hide log buttons;   rounds    number of round boxes;
+ *   pres        text of every <pre>;         tags      every tag name, once;
+ *   anchors     every link (href, rel, target, text);
+ *   onAttrs     attribute names starting with "on" (must stay empty: no inline handlers);
+ *   roundText   visible text of the first round's rendered build report;
+ *   roundTags   tag names inside that build report;
+ *   views       per open log, the label of its pressed Preview/Raw button;
+ *   mdCount     number of rendered-markdown boxes (build reports + log previews).
  */
 function snapshot() {
   const body = byId["detail-body"];
   const all = body.descendants();
   // The first element with class "meta" in the panel is the line under the title.
   const meta = all.find(e => e.className === "meta");
+  const round = all.find(e => e.className === "round");
+  const roundMd = round ? round.descendants().find(e => e.className === "md") : null;
   return {
+    tags: [...new Set(all.map(e => e.tagName))].sort(),
+    anchors: all.filter(e => e.tagName === "A").map(e => ({
+      href: e.attributes.href, rel: e.attributes.rel, target: e.attributes.target, text: e.textContent})),
+    onAttrs: all.flatMap(e => Object.keys(e.attributes).filter(k => k.toLowerCase().startsWith("on"))),
+    roundText: roundMd ? roundMd.textContent : null,
+    roundTags: roundMd ? [...new Set(roundMd.descendants().map(e => e.tagName))].sort() : [],
+    views: all.filter(e => e.className === "views").map(v =>
+      v.children.filter(b => b.attributes["aria-pressed"] === "true").map(b => b.textContent).join(",")),
+    mdCount: all.filter(e => e.className === "md").length,
     text: body.textContent,
     meta: meta.children.map(c => ({
       tag: c instanceof FakeElement ? c.tagName.toLowerCase() : "#text",
@@ -223,7 +289,32 @@ function snapshot() {
 /** Wait until all pending promises (our fake fetch calls) have settled. */
 const settle = () => new Promise(r => setTimeout(r, 0));
 
-/** Load the page script, render both fixtures, click the log button, print JSON. */
+/** Find the log button for one log name in the panel as it is drawn now. */
+function logButton(name) {
+  return byId["detail-body"].descendants().find(
+    e => e.tagName === "BUTTON" && e.className === "log" && e.textContent.endsWith(" " + name));
+}
+
+/** Find the Preview or Raw button of the n-th open log (0 = the first open log). */
+function viewButton(n, label) {
+  const views = byId["detail-body"].descendants().filter(e => e.className === "views")[n];
+  return views && views.children.find(b => b.textContent === label);
+}
+
+/**
+ * Click an element like a user, let the fake fetches finish, then redraw WITH
+ * (like the next 10-second poll would) and return a snapshot.
+ * A missing element is a test bug, so we throw with its description.
+ */
+async function clickAndRedraw(ctx, node, what) {
+  if (!node) throw new Error("not found in the panel: " + what);
+  node.dispatch("click");
+  await settle();
+  ctx.renderDetail(WITH);
+  return snapshot();
+}
+
+/** Load the page script, render both fixtures, click through the logs, print JSON. */
 async function main() {
   const htmlPath = process.argv[2];
   if (!htmlPath) throw new Error("usage: node dashboard-render.js <dashboard.html>");
@@ -249,22 +340,36 @@ async function main() {
   ctx.renderDetail(WITH);
   const withBefore = snapshot();
 
-  // Click the first log button, like a user. The page fetches the log and puts it
-  // in a <pre>. A redraw (as on the next poll) must keep that <pre> under its button.
-  const btn = byId["detail-body"].descendants().find(e => e.tagName === "BUTTON");
+  // Click the first log button, like a user. The page fetches the log and shows it.
+  // A redraw (as on the next poll) must keep it open under its button.
+  // The panel is not "open" here (openId is null), so the page's own loadDetail()
+  // does not redraw; clickAndRedraw() calls renderDetail() for it.
   const before = fetched.length;
-  if (btn) btn.dispatch("click");
-  await settle();
+  const withAfterClick = await clickAndRedraw(ctx, logButton("builder-round1.log"), "log 1 button");
   const clickFetched = fetched.slice(before);
+
+  // The steps below form one story; each snapshot is checked in e2e.py.
+  // 1. Open the markdown log too: it must start in Preview.
+  const mdOpen = await clickAndRedraw(ctx, logButton("report.md.log"), "log 2 button");
+  // 2. Switch the markdown log (the 2nd open log) to Raw.
+  const mdRaw = await clickAndRedraw(ctx, viewButton(1, "Raw"), "log 2 Raw button");
+  // 3. Just a redraw (the poll): the Raw choice must stay.
   ctx.renderDetail(WITH);
-  const withAfterClick = snapshot();
+  const mdRawRedraw = snapshot();
+  // 4. Back to Preview.
+  const mdPreview = await clickAndRedraw(ctx, viewButton(1, "Preview"), "log 2 Preview button");
+  // 5. Close the plain log with the same button: it must be gone, also after a redraw.
+  const closed = await clickAndRedraw(ctx, logButton("builder-round1.log"), "log 1 hide button");
+  ctx.renderDetail(WITH);
+  const closedRedraw = snapshot();
 
   // Job WITHOUT rounds and logs.
   ctx.renderDetail(WITHOUT);
   const without = snapshot();
 
   process.stdout.write(JSON.stringify({
-    logText: LOG_TEXT, card, with: withBefore, clickFetched, withAfterClick, without,
+    logText: LOG_TEXT, mdLog: MD_LOG, card, with: withBefore, clickFetched, withAfterClick,
+    mdOpen, mdRaw, mdRawRedraw, mdPreview, closed, closedRedraw, without,
   }, null, 1) + "\n");
 }
 

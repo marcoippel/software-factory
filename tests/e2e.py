@@ -5,7 +5,8 @@ Three issues: happy path, failing checks, and a change to a protected path.
 After they finish, the scorers (judge agents) must have graded each one, without changing its state.
 At the end the read-only dashboard (its own program, dashboard.py) is started on a free port
 and checked over HTTP. The page's own script is also run against a small fake DOM in Node
-(tests/dashboard-render.js) to check what the side panel shows; skipped when node is missing.
+(tests/dashboard-render.js) to check what the side panel shows (markdown build report, safe
+HTML and links, logs that open, close and switch Preview/Raw); skipped when node is missing.
 Notifications go to a fake notify adapter that logs every call and then fails on purpose.
 The test checks that "spec_ready" is sent exactly once per spec that waits for sign-off,
 never when sign-off is not needed, and that a failing or missing adapter breaks nothing.
@@ -505,8 +506,11 @@ def test_dashboard_render():
 
     Why: the HTTP checks only see the HTML file, not what its JavaScript draws.
     Issue #20 was such a drawing bug: Rounds and Logs showed "[object HTMLDivElement]".
-    tests/dashboard-render.js renders one job WITH a round and a log and one job WITHOUT,
-    clicks the log button, and prints JSON. Here we check that JSON.
+    tests/dashboard-render.js renders one job WITH a round and two logs and one job WITHOUT,
+    clicks through the logs (open, second log, Preview/Raw, redraw, close) and prints JSON.
+    Here we check that JSON. Issue #26 checks: the build report is rendered as markdown,
+    HTML in reports and logs stays text, only http(s) links become links, the log button
+    toggles, and Preview/Raw works and survives a redraw.
     Without `node` on PATH (e.g. a Windows dev box) we print "skip" and return.
     The gate container has node, so the gate always runs this check.
     """
@@ -537,13 +541,91 @@ def test_dashboard_render():
     print("ok   rounds show gate, reviews and build report")
 
     # Logs: one "show log ..." button per log, and clicking it opens the log.
-    if w["logButtons"] != ["show log builder-round1.log"]:
+    # The clicked button now says "hide log ..." (it toggles, issue #26).
+    if w["logButtons"] != ["show log builder-round1.log", "show log report.md.log"]:
         sys.exit(f"FAIL: log buttons: {w['logButtons']!r}")
     if r["clickFetched"] != ["/api/jobs/001-with/logs/builder-round1.log"]:
         sys.exit(f"FAIL: clicking the log button fetched {r['clickFetched']!r}")
-    if r["logText"] not in after["pres"] or after["logButtons"] != w["logButtons"]:
+    if r["logText"] not in after["pres"] or \
+            after["logButtons"] != ["hide log builder-round1.log", "show log report.md.log"]:
         sys.exit(f"FAIL: opened log not shown after a redraw: {after!r}")
     print("ok   a 'show log' button per log, and a click opens the log")
+
+    # AC1: the build report is rendered as markdown: real headings, bold, lists and code,
+    # and none of the raw markers (#, **, backticks) are left in its visible text.
+    rt, tags = w["roundText"] or "", w["roundTags"]
+    for want in ("H4", "H5", "STRONG", "OL", "UL", "LI", "CODE", "PRE"):
+        if want not in tags:
+            sys.exit(f"FAIL: build report misses a <{want.lower()}>: {tags!r}")
+    for raw in ("#", "**", "`"):
+        if raw in rt:
+            sys.exit(f"FAIL: build report still shows raw {raw!r}: {rt!r}")
+    for want in ("Build report", "What I did", "bold words", "code span", "first step", "bullet two"):
+        if want not in rt:
+            sys.exit(f"FAIL: build report misses the text {want!r}: {rt!r}")
+    print("ok   build report rendered as markdown (headings, bold, lists, code)")
+
+    # AC2: HTML in the report and in a log (Preview and Raw) is shown as literal text.
+    # No <script> or <img> element may exist, and no "on..." attribute anywhere.
+    steps = {"with": w, "after click": after, "md preview": r["mdOpen"], "md raw": r["mdRaw"],
+             "md raw redraw": r["mdRawRedraw"], "md preview again": r["mdPreview"],
+             "closed": r["closed"], "closed redraw": r["closedRedraw"]}
+    for name, snap in steps.items():
+        bad = [t for t in snap["tags"] if t in ("SCRIPT", "IMG", "IFRAME", "STYLE")]
+        if bad or snap["onAttrs"]:
+            sys.exit(f"FAIL: panel ({name}) has HTML from the input: tags {bad!r}, on-attrs {snap['onAttrs']!r}")
+    for want in ("<script>alert(1)</script>", "<img src=x onerror=alert(1)>"):
+        if want not in rt:
+            sys.exit(f"FAIL: build report does not show {want!r} as text: {rt!r}")
+        if want not in r["mdOpen"]["text"]:
+            sys.exit(f"FAIL: log preview does not show {want!r} as text")
+    if r["mdLog"] not in r["mdRaw"]["pres"]:
+        sys.exit(f"FAIL: raw view of the markdown log is not its exact text: {r['mdRaw']['pres']!r}")
+    print("ok   HTML in a build report or log is shown as text, never as elements")
+
+    # AC3: only http(s) links become <a>, with rel=noopener noreferrer and a new tab.
+    # javascript: and data: links stay text (the whole "[text](url)" is visible).
+    def links(snap):
+        '''The links in one snapshot, without the PR link (that one has its own check).'''
+        return [a for a in snap["anchors"] if a["text"] != "PR"]
+    want_report = [{"href": "https://example.invalid/ok", "rel": "noopener noreferrer", "target": "_blank", "text": "ok"}]
+    if links(w) != want_report:
+        sys.exit(f"FAIL: build report links: {links(w)!r}")
+    want_log = want_report + [{"href": "https://example.invalid/log", "rel": "noopener noreferrer",
+                               "target": "_blank", "text": "good"}]
+    if links(r["mdOpen"]) != want_log:
+        sys.exit(f"FAIL: log preview links: {links(r['mdOpen'])!r}")
+    for name, snap in steps.items():
+        if any(not a["href"].startswith(("http://", "https://")) for a in snap["anchors"]):
+            sys.exit(f"FAIL: panel ({name}) has a non-http(s) link: {snap['anchors']!r}")
+    if "[bad](javascript:alert(1))" not in rt or "[bad2](data:text/html,x)" not in rt:
+        sys.exit(f"FAIL: refused links are not shown as plain text: {rt!r}")
+    print("ok   only http(s) links are clickable, with rel=noopener noreferrer")
+
+    # AC6: a plain log opens in Raw, a markdown log opens in Preview.
+    # `views` lists, per open log (top to bottom), its pressed button.
+    if after["views"] != ["Raw"] or r["mdOpen"]["views"] != ["Raw", "Preview"]:
+        sys.exit(f"FAIL: first view: plain log {after['views']!r}, both logs {r['mdOpen']['views']!r}")
+    if r["mdOpen"]["mdCount"] != 2:   # the build report + the log preview
+        sys.exit(f"FAIL: markdown log preview not rendered: {r['mdOpen']!r}")
+    print("ok   a plain log opens as Raw, a markdown log as Preview")
+
+    # AC5: Preview/Raw switches the view; Raw is the exact text; the choice survives a redraw.
+    for name in ("mdRaw", "mdRawRedraw"):
+        snap = r[name]
+        if snap["views"] != ["Raw", "Raw"] or r["mdLog"] not in snap["pres"] or snap["mdCount"] != 1:
+            sys.exit(f"FAIL: Raw view ({name}): {snap!r}")
+    if r["mdPreview"]["views"] != ["Raw", "Preview"] or r["mdPreview"]["mdCount"] != 2:
+        sys.exit(f"FAIL: back to Preview: {r['mdPreview']!r}")
+    print("ok   Preview/Raw switches the view and keeps the choice after a redraw")
+
+    # AC4: the same button closes the log again; it stays closed after a redraw.
+    for name in ("closed", "closedRedraw"):
+        snap = r[name]
+        if snap["logButtons"] != ["show log builder-round1.log", "hide log report.md.log"] \
+                or r["logText"] in snap["pres"] or snap["views"] != ["Preview"]:
+            sys.exit(f"FAIL: closing a log ({name}): {snap!r}")
+    print("ok   a log opens and closes with the same button, also after a redraw")
 
     # Without rounds and logs: a clear note instead of an empty or broken section.
     if "no rounds yet" not in wo["text"] or "no logs yet" not in wo["text"]:
@@ -613,6 +695,9 @@ def test_dashboard(proj):
         # Job text must be shown as text. The comments may mention innerHTML; code would write ".innerHTML".
         if ".innerHTML" in body:
             sys.exit("FAIL: the dashboard page must not use innerHTML")
+        # No npm, no CDN (issue #26): the page may not load an external script or stylesheet.
+        if "<script src" in body or "<link" in body:
+            sys.exit("FAIL: the dashboard page must not load an external script or stylesheet")
         print("ok   dashboard serves the page with CSP, nosniff and no-store")
 
         # The job list: the three jobs (the broken one skipped) and all twelve states in order.
