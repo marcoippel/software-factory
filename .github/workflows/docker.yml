@@ -1,11 +1,17 @@
-# docker: build and push the software-factory container image to ghcr.io.
+# docker: build and push the software-factory container images to ghcr.io.
+#
+# There are two images, built side by side from the same commit:
+#   - software-factory            the runner (Dockerfile): orchestrator, agents, git, gh, claude, .NET
+#   - software-factory-dashboard  the read-only job dashboard (Dockerfile.dashboard): only Python
 #
 # When does this run?
 #   - On every push to main (so the image is always up to date with the code).
 #   - On every version tag (v*), so a release also ships a tagged image.
 #
-# The image is published to: ghcr.io/marcoippel/software-factory
-# Tags:
+# The images are published to:
+#   ghcr.io/marcoippel/software-factory
+#   ghcr.io/marcoippel/software-factory-dashboard
+# Tags (the same rules for both):
 #   :42       -> the build number of the workflow run (github.run_number).
 #                Every run gets a new number, so every image has its own
 #                tag. We no longer use :latest, because it moves around and
@@ -26,6 +32,19 @@ permissions:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    # A "matrix" runs the same steps once per entry below, in parallel. One list, so the two
+    # images can never get different build steps by accident. If one fails, the other still
+    # finishes (fail-fast off), so a broken dashboard image never blocks the runner image.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ghcr.io/marcoippel/software-factory
+            dockerfile: Dockerfile
+            cache_scope: runner
+          - image: ghcr.io/marcoippel/software-factory-dashboard
+            dockerfile: Dockerfile.dashboard
+            cache_scope: dashboard
     steps:
       - uses: actions/checkout@v7
 
@@ -48,7 +67,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/marcoippel/software-factory
+          images: ${{ matrix.image }}
           tags: |
             type=raw,value=${{ github.run_number }}
             type=semver,pattern={{version}}
@@ -58,9 +77,11 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          file: ${{ matrix.dockerfile }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Cache layers between runs to speed up rebuilds.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Cache layers between runs to speed up rebuilds. Each image has its own cache
+          # "scope"; without it the two images would overwrite each other's cache.
+          cache-from: type=gha,scope=${{ matrix.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
