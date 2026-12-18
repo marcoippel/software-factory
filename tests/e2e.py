@@ -25,6 +25,11 @@ How the test works, in short:
      needs_human job; a label without new comments changes nothing. Then small direct
      checks of move() (the only way out of a finished state), the round budget and the
      webhook's trigger labels.
+  7. Then opt-in auto-merge (issue #30): with the default config no PR was handed to
+     auto-merge; with `auto_merge: low` a new low-risk job gets it (issue 6); when the
+     platform refuses, the job still ends ready and the human is told (issue 7).
+     A small table test checks the rule itself, also for medium and high risk
+     (the fake intake always says "low", so only the table can reach those).
 
 Run it with: python3 tests/e2e.py   (or `py tests/e2e.py` on Windows)
 """
@@ -293,6 +298,50 @@ def test(t):
     print("ok   a missing notify adapter breaks nothing")
 
     test_human_feedback(proj, db_path, factory, job, expect)
+
+    # --- Auto-merge (issue #30). Last, so the PR and job counts checked above stay valid. ---
+    # Until now the config never mentioned auto_merge, so the default ("never") applied.
+    # Jobs 001 and 004 became ready that way: neither may have been handed to auto-merge.
+    print("== auto-merge: off by default")
+    db = json.loads(db_path.read_text())
+    if db.get("auto_merge") or any("Auto-merge" in c["text"] for c in db["comments"]):
+        sys.exit(f"FAIL: auto-merge was used without opting in: {db.get('auto_merge')}")
+    print("ok   the default config never asks for auto-merge")
+
+    # Opt in. spec_signoff: high_risk, so the low-risk job runs to the end without a human.
+    print("== auto-merge: low-risk job with auto_merge: low")
+    set_config("auto_merge: low\ngates:\n  spec_signoff: high_risk\n")
+    add_issue(6, "Add power")
+    factory("run")
+    expect("006", "ready")
+    pr6 = job("006")["pr"]
+    db = json.loads(db_path.read_text())
+    pr = db["prs"][int(pr6.rsplit("/", 1)[1]) - 1]
+    if pr6 not in db.get("auto_merge", []) or pr["draft"]:
+        sys.exit(f"FAIL: PR of 006 not handed to auto-merge: {db.get('auto_merge')} {pr}")
+    if not any(c["issue"] == "6" and "Auto-merge is on" in c["text"] for c in db["comments"]):
+        sys.exit("FAIL: the issue comment does not say auto-merge is on")
+    print("ok   auto-merge turned on for the low-risk job, and the issue says so")
+
+    # The platform refuses (like a repo with "Allow auto-merge" switched off).
+    print("== auto-merge: the platform refuses")
+    db = json.loads(db_path.read_text())
+    db["auto_merge_fail"] = True
+    db_path.write_text(json.dumps(db))
+    add_issue(7, "Add modulo")
+    factory("run")
+    expect("007", "ready")    # not "failed": a refused auto-merge must not break a job
+    db = json.loads(db_path.read_text())
+    if job("007")["pr"] in db.get("auto_merge", []):
+        sys.exit("FAIL: a refused auto-merge was recorded as done")
+    if "factory:ready-for-review" not in db["issues"]["7"]["labels"]:
+        sys.exit(f"FAIL: ready label missing on 007: {db['issues']['7']['labels']}")
+    if not any(c["issue"] == "7" and "could not be turned on" in c["text"] and "merge by hand" in c["text"]
+               for c in db["comments"]):
+        sys.exit("FAIL: the issue comment does not ask the human to merge by hand")
+    print("ok   a refused auto-merge leaves the job ready and asks the human to merge")
+
+    test_auto_merge_rule()
     test_move_edges()
     test_rounds_left()
     test_webhook_labels()
@@ -419,6 +468,38 @@ def test_human_feedback(proj, db_path, factory, job, expect):
     if not any("No new feedback" in c["text"] for c in db["comments"][n_comments:]):
         sys.exit("FAIL: no comment that explains why nothing happened")
     print("ok   no new feedback: 001 stays ready, gets a comment and loses the label")
+
+
+def test_auto_merge_rule():
+    """wants_auto_merge() says yes only for `auto_merge: low` + `risk: low` + a PR (issue #30).
+
+    A table of (config value, risk, pr) -> expected answer. MISSING means "key not there at all".
+    It checks the fail-closed side most: odd values, other risks or no PR must all say no.
+    """
+    print("== auto-merge rule")
+    orch = load_orchestrator()
+    MISSING = object()   # a marker: leave the key out of the dict
+    pr = "https://example.test/pr/1"
+    table = [
+        ("low", "low", pr, True),
+        ("never", "low", pr, False),
+        (MISSING, "low", pr, False),      # no setting = the default "never"
+        ("LOW", "low", pr, False),        # exact match only, no case folding
+        (True, "low", pr, False),         # YAML `auto_merge: yes` becomes True; not "low"
+        ("low", "medium", pr, False),
+        ("low", "high", pr, False),
+        ("low", None, pr, False),
+        ("low", MISSING, pr, False),
+        ("low", "low", None, False),      # no PR, nothing to merge
+        ("low", "low", MISSING, False),
+    ]
+    for setting, risk, url, want in table:
+        cfg = {} if setting is MISSING else {"auto_merge": setting}
+        job = {k: v for k, v in (("risk", risk), ("pr", url)) if v is not MISSING}
+        got = orch.wants_auto_merge(cfg, job)
+        if got is not want:
+            sys.exit(f"FAIL wants_auto_merge({cfg}, {job}) = {got!r}, want {want}")
+    print(f"ok   the auto-merge rule holds for {len(table)} cases")
 
 
 def test_move_edges():
