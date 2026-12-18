@@ -5,7 +5,7 @@
 1. **Hard rules in a script, judgement in agents.** The state machine in `bin/factory` only knows legal transitions. Agents write a result file; the script decides what happens next.
 2. **Everything that differs per customer sits behind an adapter or in config.** AI tool, platform and technology can be swapped independently.
 3. **Fail closed.** An unreadable intake outcome counts as high risk, an unreadable review verdict as "changes needed", a crash parks the job as `failed`.
-4. **Human at the important points.** Spec approval up front (always by default), review and merge afterwards. There is no auto-merge.
+4. **Human at the important points.** Spec approval up front (always by default), review and merge afterwards. There is no auto-merge, unless a project opts in with `auto_merge: low`: then GitHub auto-merges the PR of a low-risk job once the required checks pass.
 
 ## States
 

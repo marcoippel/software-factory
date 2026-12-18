@@ -50,7 +50,7 @@ flowchart TD
 
 Things to know:
 
-- **Two human gates.** You approve the plan before anything is built. You review and merge at the end. The factory never merges and never deploys.
+- **Two human gates.** You approve the plan before anything is built. You review and merge at the end. The factory never merges and never deploys. (Opt-in: with `auto_merge: low`, GitHub auto-merges the PR of a low-risk job once the required checks pass.)
 - **A limited number of rounds.** Each time the gate or a reviewer says no, the builder tries again. After `rounds` attempts (3 by default) the factory stops and calls you.
 - **You can send a finished job back.** Is the draft PR `ready`, but do you want changes? Write them on the pull request (a comment, a review or a comment on a line). Then add the label `factory:changes-requested` to the **issue**. The next run gives the builder every PR comment made since the job became ready, and the job goes through the gate, the reviewers and the judges again, with a fresh set of `rounds`. The same PR gets the new commits. The label is removed once the factory picked it up. No new comments? Then nothing is built and the factory says so on the issue. The label only works on a `ready` job; on any other job it is ignored.
 - **The grade does not decide anything.** The judges look at a finished job (`ready` or `needs_human`) and only give a score.
@@ -150,7 +150,7 @@ Where to see the grades:
 - runs the gate: build, test and the protected-path check
 - pushes the code to a `factory/*` branch and opens the draft pull request
 - sets labels and posts comments
-- never merges and never deploys. That is up to you.
+- never merges and never deploys. That is up to you. (Only if you set `auto_merge: low` does it ask GitHub to auto-merge low-risk PRs after the required checks.)
 
 **An agent cannot:**
 
