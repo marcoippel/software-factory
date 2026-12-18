@@ -11,8 +11,9 @@ Dockerfile.dashboard can be so small.
 
 How to read this file (top to bottom):
   1. Rules for names from the URL (regexes) and DashError, the "bad request" signal.
-  2. Plain read functions: dash_job_dir, dash_load, dash_jobs, dash_detail, dash_log.
-     They do all the work and hold all the path checks, so the safety rules live in one place.
+  2. Plain read functions: dash_job_dir, dash_load, dash_jobs, dash_detail, dash_log and
+     dash_score. They do all the work. The path checks live in two helpers, dash_job_dir (the
+     job folder) and _dash_child (one file in logs/ or scores/), so the safety rules sit in one place.
   3. DashboardHandler: the request handler. It routes a URL to a read function and adds headers.
   4. DashboardServer: the server itself (one thread per request).
   5. serve() starts the server and blocks until Ctrl+C. main() reads the command line and calls it.
@@ -22,6 +23,8 @@ Safety, in short. There is no login, so anyone who can reach the port can read t
   - Every name taken from the URL must match a strict pattern. That already rules out
     "..", "/", "\\", ":" and "%". After that we also resolve the real path and check that it
     still sits inside factory/jobs (belt and braces).
+  - File names we LIST (logs, scores) come from the disk, so they pass the very same checks
+    before we show them. A symlink in scores/ that points outside is neither listed nor served.
   - On loopback we check the Host header, to block "DNS rebinding" (see _host_ok).
   - The dashboard never writes a file.
 """
@@ -72,6 +75,19 @@ DASH_LOG = re.compile(r"[a-z0-9-]+-round[0-9]+\.log")
 DASH_ROUND = re.compile(r"round-([0-9]+)")
 # We send at most the last 2 MB of a log. A huge log would otherwise freeze the browser tab.
 DASH_LOG_CAP = 2 * 1024 * 1024
+# A score file is "<scorer slug>.md", e.g. "job-quality.md". The orchestrator writes one per
+# scorer (see the scorer step in bin/factory). A custom scorer whose slug has "_" or capitals
+# does not match and is simply not shown: we would rather hide a file than loosen the rule.
+DASH_SCORE = re.compile(r"[a-z0-9-]+\.md")
+# Score files get the same 2 MB cap as logs. But for scores we keep the START of the file,
+# because the LABEL line and the reasons are at the top.
+DASH_SCORE_CAP = DASH_LOG_CAP
+# How many bytes of a score file we read to find its LABEL line for the list. The label is on
+# line 1, so 4 KB is plenty, and listing a job never reads a big file in full.
+DASH_LABEL_READ = 4096
+# The label shown next to a score's name is cut to this many characters. It comes from an AI
+# agent, so it could be anything; a long one would only push the layout apart.
+DASH_LABEL_MAX = 40
 # Host headers we accept when the server listens on loopback (any port may follow).
 # "[::1]" has brackets because that is how an IPv6 address is written in a URL.
 DASH_HOST_OK = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?", re.I)
@@ -169,14 +185,71 @@ def dash_jobs(jobs: pathlib.Path, states: list) -> dict:
     return {"states": list(states), "generated": _now(), "jobs": cards}
 
 
+def _dash_child(jobs: pathlib.Path, d: pathlib.Path, sub: str, name: str,
+                pattern: re.Pattern, what: str) -> pathlib.Path:
+    """Turn a file name into the path of that file directly in the job's `sub` folder.
+
+    In:  the jobs folder, the job folder `d` (already checked by dash_job_dir), the sub
+         folder ("logs" or "scores"), the file name, the pattern it must match, and a word
+         for the error message ("log" or "score").
+    Out: the resolved path of an existing file.
+    The same two checks as dash_job_dir, so logs and scores share one set of rules:
+      1. The name must fullmatch `pattern`. That rules out "..", "/", "\\" and the like.
+      2. The resolved file (symlinks followed) must sit DIRECTLY in the resolved sub folder,
+         and inside factory/jobs. So a symlink "x.md -> ../job.json" or "x.md -> /etc/passwd"
+         is refused, even though its name looks fine.
+    Fails: bad name or a path that leads elsewhere -> DashError 400 "invalid <what> name".
+           A valid name but no such file -> DashError 404 "no such <what>".
+    """
+    if not pattern.fullmatch(name):
+        raise DashError(400, f"invalid {what} name")
+    folder = (d / sub).resolve()
+    p = (folder / name).resolve()
+    if p.parent != folder or not p.is_relative_to(jobs.resolve()):
+        raise DashError(400, f"invalid {what} name")
+    if not p.is_file():
+        raise DashError(404, f"no such {what}")
+    return p
+
+
+def _dash_scores(jobs: pathlib.Path, d: pathlib.Path) -> list:
+    """The `scores` list of a job's details: one entry per score file the page may show.
+
+    In:  the jobs folder and the (checked) job folder.
+    Out: a list of {"name": "job-quality.md", "scorer": "job-quality", "label": "approve" | None},
+         sorted by name. No scores/ folder -> an empty list (not an error).
+    Every file must pass _dash_child, the same check the score endpoint uses. A file that
+    fails (bad name, symlink to outside, a folder) is left out, so every button on the page
+    works and nothing outside the job is even mentioned.
+    The label is the `LABEL:` line of the file itself (not job.json), read from at most the
+    first DASH_LABEL_READ bytes, and only AFTER the path check. Quotes and backticks around
+    it are dropped and it is cut to DASH_LABEL_MAX characters. A file we cannot read is skipped.
+    """
+    if not (d / "scores").is_dir():
+        return []
+    out = []
+    for name in sorted(p.name for p in (d / "scores").iterdir()):
+        try:
+            p = _dash_child(jobs, d, "scores", name, DASH_SCORE, "score")
+            with p.open("rb") as fh:
+                head = fh.read(DASH_LABEL_READ).decode("utf-8", errors="replace")
+        except (DashError, OSError):
+            continue   # refused or unreadable: do not list it
+        label = (_field(head, "LABEL") or "").strip("`'\" ")[:DASH_LABEL_MAX] or None
+        out.append({"name": name, "scorer": name[:-len(".md")], "label": label})
+    return out
+
+
 def dash_detail(jobs: pathlib.Path, jid: str) -> dict:
-    """The reply of GET /api/jobs/<id>: the card fields plus history, rounds, logs and has_spec.
+    """The reply of GET /api/jobs/<id>: the card fields plus history, rounds, logs, scores
+    and has_spec.
 
     Per round-<n> folder (sorted by number) we give:
       build   the text of build.md (what the builder says it did), or None
       gate    the VERDICT line of checks.md (PASS/FAIL), or None
       reviews {role: PASS | CHANGES | unknown}, from each review-<role>.md
     Verdicts are read with field(), the same way the orchestrator reads them.
+    `scores` is the list from _dash_scores (name, scorer and LABEL value per score file).
     Raises DashError for a bad id (400), an unknown job or an unreadable job.json (404).
     """
     d = dash_job_dir(jobs, jid)
@@ -203,26 +276,21 @@ def dash_detail(jobs: pathlib.Path, jid: str) -> dict:
         if logs_dir.is_dir() else []
     history = job.get("history")
     return {**_dash_card(d.name, job), "history": history if isinstance(history, list) else [],
-            "rounds": rounds, "logs": logs, "has_spec": (d / "spec.md").is_file()}
+            "rounds": rounds, "logs": logs, "scores": _dash_scores(jobs, d),
+            "has_spec": (d / "spec.md").is_file()}
 
 
 def dash_log(jobs: pathlib.Path, jid: str, name: str) -> str:
     """The reply of GET /api/jobs/<id>/logs/<name>: the raw log text, at most the last 2 MB.
 
-    Same two checks as dash_job_dir: the name must match DASH_LOG, and the resolved file
+    The path checks are in _dash_child: the name must match DASH_LOG, and the resolved file
     must sit directly in the job's logs/ folder (and so inside factory/jobs).
     When the log is bigger than DASH_LOG_CAP, a one-line note on top says it was cut.
+    We keep the END of a log, because that is where a run failed.
     Bad name -> 400. Valid name but no such file -> 404.
     """
     d = dash_job_dir(jobs, jid)
-    if not DASH_LOG.fullmatch(name):
-        raise DashError(400, "invalid log name")
-    logs_dir = (d / "logs").resolve()
-    p = (logs_dir / name).resolve()
-    if p.parent != logs_dir or not p.is_relative_to(jobs.resolve()):
-        raise DashError(400, "invalid log name")
-    if not p.is_file():
-        raise DashError(404, "no such log")
+    p = _dash_child(jobs, d, "logs", name, DASH_LOG, "log")
     with p.open("rb") as fh:
         size = fh.seek(0, os.SEEK_END)   # seek to the end returns the file size
         start = max(0, size - DASH_LOG_CAP)
@@ -232,6 +300,28 @@ def dash_log(jobs: pathlib.Path, jid: str, name: str) -> str:
     text = data.decode("utf-8", errors="replace")
     if start:
         text = f"[log is {size} bytes; showing only the last {DASH_LOG_CAP} bytes]\n" + text
+    return text
+
+
+def dash_score(jobs: pathlib.Path, jid: str, name: str) -> str:
+    """The reply of GET /api/jobs/<id>/scores/<name>: a scorer's explanation, as raw text.
+
+    The path checks are in _dash_child: the name must match DASH_SCORE, and the resolved
+    file must sit directly in the job's scores/ folder (and so inside factory/jobs).
+    Unlike a log, we keep the START of a big file (at most DASH_SCORE_CAP bytes): the LABEL
+    line and the reasons are at the top. A one-line note on top says when it was cut.
+    Bad name -> 400. Valid name but no such file -> 404.
+    """
+    d = dash_job_dir(jobs, jid)
+    p = _dash_child(jobs, d, "scores", name, DASH_SCORE, "score")
+    with p.open("rb") as fh:
+        size = fh.seek(0, os.SEEK_END)   # seek to the end returns the file size
+        fh.seek(0)
+        data = fh.read(DASH_SCORE_CAP)
+    # The cut may land in the middle of a UTF-8 character; errors="replace" makes that one "?" sign.
+    text = data.decode("utf-8", errors="replace")
+    if size > DASH_SCORE_CAP:
+        text = f"[score file is {size} bytes; showing only the first {DASH_SCORE_CAP} bytes]\n" + text
     return text
 
 
@@ -253,6 +343,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
       /api/jobs                      dash_jobs()
       /api/jobs/<id>                 dash_detail()
       /api/jobs/<id>/logs/<name>     dash_log()
+      /api/jobs/<id>/scores/<name>   dash_score()
     Anything else is 404. The handler holds no logic of its own beyond routing and headers.
     It finds the jobs folder, the list of states, the page and the loopback flag on self.server
     (set by serve()).
@@ -291,6 +382,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, dash_detail(self.server.jobs, parts[2]))
             elif len(parts) == 5 and parts[:2] == ["api", "jobs"] and parts[3] == "logs":
                 text = dash_log(self.server.jobs, parts[2], parts[4])
+                self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+            elif len(parts) == 5 and parts[:2] == ["api", "jobs"] and parts[3] == "scores":
+                # Plain text, like a log. The page renders it as markdown itself, safely.
+                text = dash_score(self.server.jobs, parts[2], parts[4])
                 self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
             else:
                 raise DashError(404, "not found")
