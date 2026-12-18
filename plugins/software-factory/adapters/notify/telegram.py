@@ -3,14 +3,16 @@
 
 What is a notify adapter?
   The orchestrator calls this script whenever something worth reporting happens:
-  a PR is ready, a job needs human help, or a job crashed unexpectedly.
+  a PR is ready, a spec waits for a human to approve it, a job needs human
+  help, or a job crashed unexpectedly.
   To use a different messaging service, write another script with the same
   interface and change `notify: telegram` in factory/factory.yaml.
 
 Contract (see adapters/README.md):
   notify <event> <job_id> <issue_number> <title> <pr_url_or_dash> <detail>
 
-  event         one of: ready, needs_human, failed
+  event         one of: ready, spec_ready, needs_human, failed
+                (spec_ready = a spec waits for the label that approves it)
   job_id        e.g. 042-add-dark-mode-support
   issue_number  integer
   title         the issue title
@@ -41,6 +43,7 @@ import urllib.request
 # Emoji per event, so the message is instantly recognisable in the chat.
 EMOJI = {
     "ready":       "✅",
+    "spec_ready":  "📝",
     "needs_human": "⚠️",
     "failed":      "❌",
 }
@@ -48,6 +51,7 @@ EMOJI = {
 # Human-readable headline per event.
 HEADLINE = {
     "ready":       "PR ready for review",
+    "spec_ready":  "Spec waiting for approval",
     "needs_human": "Needs human help",
     "failed":      "Job failed",
 }
@@ -135,4 +139,7 @@ def main(argv: list[str]) -> None:
         sys.exit(0)
 
 
-main(sys.argv[1:])
+# Only run when started as a script. Tests import this file to check
+# build_message(); then nothing may be sent and sys.exit() may not be called.
+if __name__ == "__main__":
+    main(sys.argv[1:])
