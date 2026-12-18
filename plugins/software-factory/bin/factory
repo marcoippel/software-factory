@@ -111,6 +111,9 @@ DEFAULTS = {
         "changes_requested": "factory:changes-requested",  # (you) PR feedback written, build again
     },
     "gates": {"spec_signoff": "always"},  # always | high_risk
+    # never | low. low = ask the platform to auto-merge the PR of a low-risk job once the
+    # required checks pass. "never" keeps the human merge click for every job.
+    "auto_merge": "never",
     "protected_paths": [],       # globs the agent may never change (the gate fails if it does)
     "reviewers": {
         "always": ["code"],                      # reviewers for every job
@@ -689,16 +692,67 @@ PR_RESULT_MARKER = "Factory result:"        # finish_ready() writes this on the 
 PR_SCORES_MARKER = "### Factory scores"     # post_scores() writes this (on the PR when post_to_pr is on)
 
 
+def wants_auto_merge(cfg: dict, job: dict) -> bool:
+    """Should the factory ask the platform to auto-merge this job's PR? Pure rule, no side effects.
+
+    In: the merged config and the job dict. Out: True or False. It never raises.
+    True only when all three hold:
+      - the project opted in with exactly `auto_merge: low`;
+      - intake rated this job exactly `risk: low`;
+      - the job has a PR (there is something to merge).
+    We compare with `==` on purpose. This is "fail closed": a typo ("Low", "lwo"),
+    a YAML `true`, a missing key, or medium/high risk all give False.
+    So a mistake in the config can only ever mean "a human merges", never the other way round.
+    """
+    return cfg.get("auto_merge") == "low" and job.get("risk") == "low" and bool(job.get("pr"))
+
+
+def enable_auto_merge(ctx: Ctx, job) -> str:
+    """Ask the platform adapter to turn on auto-merge for the job's PR. Never raises.
+
+    The factory does not merge itself. It only asks the platform (GitHub) to merge
+    later, once the required checks are green. A human can still switch it off on the PR.
+    In: the job (its "pr" is used). Out: one line of text for the issue comment,
+    which tells the human whether auto-merge is on or whether they must merge by hand.
+    When it fails, we print a warning to stderr and return the "merge by hand" line.
+    Same idea as notify(): a failed extra must never stop a job that passed every gate.
+      OSError      - the adapter could not be started.
+      RuntimeError - sh() raised (for example a timeout).
+      exit code != 0 - the adapter said no (repo without "Allow auto-merge", Azure stub, ...).
+    """
+    try:
+        r = ctx.plat("pr-auto-merge", job["pr"], check=False)
+        if r.returncode == 0:
+            return ("Auto-merge is on: GitHub merges this PR (squash) once the required checks pass. "
+                    "Turn it off on the PR to stop it.")
+        # Keep only the last bit of the error: enough to see the cause, short enough for a comment.
+        why = (r.stderr or r.stdout or "").strip()[-200:] or f"exit code {r.returncode}"
+    except (OSError, RuntimeError) as e:
+        why = str(e)[-200:]
+    print(f"[{job['id']}] auto-merge could not be turned on: {why}", file=sys.stderr)
+    return f"Auto-merge could not be turned on ({why}). Please merge by hand."
+
+
 def finish_ready(ctx: Ctx, job, summary: str):
-    """Success: summarise on the PR, label the issue, tell the author. The human takes over from here (review + merge)."""
+    """Success: summarise on the PR, label the issue, tell the author.
+
+    Normally the human takes over from here (review + merge).
+    Exception, only when the project opted in: with `auto_merge: low` and a job that
+    intake rated `risk: low`, we ask the platform to auto-merge the PR. GitHub then
+    merges it once the required checks pass. The factory itself still never merges.
+    Order matters: auto-merge runs after the PR summary comment and before the issue
+    comment, so that the issue comment can say whether auto-merge is on.
+    """
     jd = jdir(ctx, job)
     build = jd / f"round-{job['round']}" / "build.md"
     note = f"{PR_RESULT_MARKER} all gates passed ({summary}).\n\n" + (build.read_text(encoding="utf-8") if build.exists() else "")
     f = jd / "pr-summary.md"
     f.write_text(note, encoding="utf-8")
     ctx.plat("pr-comment", job["pr"], str(f), check=False)
+    # Empty when auto-merge is off, so the issue comment stays exactly as it was before.
+    auto = f"\n\n{enable_auto_merge(ctx, job)}" if wants_auto_merge(ctx.cfg, job) else ""
     label(ctx, job, "add", ctx.labels["ready"])
-    say(ctx, job, f"Draft PR ready for your review: {job['pr']}\n\nReviews: {summary}", "ready")
+    say(ctx, job, f"Draft PR ready for your review: {job['pr']}\n\nReviews: {summary}{auto}", "ready")
     move(ctx, job, "ready", summary)
     ctx.notify("ready", job, summary)
 
