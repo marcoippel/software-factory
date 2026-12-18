@@ -12,6 +12,10 @@ profile: dotnet          # technology profile in the plugin: checks, checklists,
 base_branch: main             # branch the factory branches from and opens pull requests against
 rounds: 3                     # max build rounds per job before a human is called in
 
+# notify: adapter that sends status messages (spec waiting for approval, PR ready, ...).
+# Needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment of the factory Jobs.
+notify: telegram
+
 gates:
   spec_signoff: always        # always | high_risk. Keep "always" for customer work.
 
