@@ -19,14 +19,21 @@
   so the fixtures hold script tags, <img onerror> and javascript:/data: links,
   and the snapshot reports every tag, link and "on..." attribute in the panel.
 
+  Issue #28 added a Scores section: one row per scorer file, with its LABEL
+  value next to the button. A score opens and closes like a log (same code)
+  and starts in Preview. Its fixture holds the same kind of attacks.
+
   Reading guide:
     1. Fake DOM: FakeNode, FakeText, FakeElement and the fake document.
     2. Fake network: fetch() answers from fixed test data and records every URL.
        Each log name has its own text: one plain log, one markdown log.
-    3. Fixtures: one job WITH a (markdown) round and two logs, one job WITHOUT either.
+       A score URL gets the markdown score text.
+    3. Fixtures: one job WITH a (markdown) round, two scores and two logs,
+       one job WITHOUT any of them.
     4. main(): load the page script, render both jobs, then click like a user:
        open a log, open a second one, switch Preview/Raw, redraw in between,
-       and close a log again. Print one JSON object with a snapshot of each step.
+       and close a log again. Then open a score, switch it to Raw and close it.
+       Print one JSON object with a snapshot of each step.
 
   On any error we print it to stderr and exit 1, so e2e.py fails loudly.
 */
@@ -174,6 +181,16 @@ const MD_LOG = [
 ].join("\n");
 // The text per log name. An unknown name gets LOG_TEXT.
 const LOGS = {"builder-round1.log": LOG_TEXT, "report.md.log": MD_LOG};
+// A scorer's explanation, as the factory writes it: "LABEL: <value>" on line 1, then
+// markdown. It carries HTML too, which must stay text in Preview and Raw.
+const SCORE_MD = [
+  "LABEL: approve",
+  "",
+  "## Why",
+  "The job is **good**.",
+  "",
+  "<script>alert(1)</script> and <img src=x onerror=alert(1)>",
+].join("\n");
 
 /** The board data the page loads on start-up. One card, so card() is checked too. */
 const BOARD = {
@@ -183,13 +200,14 @@ const BOARD = {
 
 /**
  * Fake fetch(): answers right away with fixed data. It always says "ok".
- * Logs get their text from LOGS (by the last part of the URL), the job list
- * gets BOARD, anything else gets {}.
+ * Logs get their text from LOGS (by the last part of the URL), any score gets
+ * SCORE_MD, the job list gets BOARD, anything else gets {}.
  */
 function fakeFetch(url) {
   fetched.push(url);
   const logName = url.includes("/logs/") ? decodeURIComponent(url.split("/logs/")[1]) : null;
-  const body = logName !== null ? (LOGS[logName] || LOG_TEXT) : url === "/api/jobs" ? BOARD : {};
+  const body = logName !== null ? (LOGS[logName] || LOG_TEXT)
+    : url.includes("/scores/") ? SCORE_MD : url === "/api/jobs" ? BOARD : {};
   return Promise.resolve({
     ok: true,
     status: 200,
@@ -225,22 +243,25 @@ const BUILD_MD = [
   "[ok](https://example.invalid/ok) [bad](javascript:alert(1)) [bad2](data:text/html,x)",
 ].join("\n");
 
-// A job WITH one round (gate, review, markdown build report) and two logs:
-// a plain one and a markdown one.
+// A job WITH one round (gate, review, markdown build report), two scores (one
+// with a label, one without) and two logs: a plain one and a markdown one.
 const WITH = {
   id: "001-with", issue: 1, title: "With rounds", state: "ready", risk: "low", round: 1,
   pr: "https://example.invalid/pr/1", has_spec: true,
   history: [{from: "new", to: "ready", at: "2026-01-01T00:00:00Z", note: "done"}],
   rounds: [{round: 1, gate: "PASS", reviews: {code: "PASS"}, build: BUILD_MD}],
+  scores: [{name: "job-quality.md", scorer: "job-quality", label: "approve"},
+           {name: "spec-quality.md", scorer: "spec-quality", label: null}],
   logs: ["builder-round1.log", "report.md.log"],
 };
 
-// A job WITHOUT rounds and logs, like job #19 in the issue (rejected, no spec).
+// A job WITHOUT rounds, scores and logs, like job #19 in the issue (rejected, no spec).
 const WITHOUT = {
   id: "002-without", issue: 2, title: "Without rounds", state: "rejected", risk: "high", round: 0,
   pr: null, has_spec: false,
   history: [{from: "new", to: "rejected", at: "2026-01-01T00:00:00Z", note: null}],
   rounds: [],
+  scores: [],
   logs: [],
 };
 
@@ -255,8 +276,10 @@ const WITHOUT = {
  *   onAttrs     attribute names starting with "on" (must stay empty: no inline handlers);
  *   roundText   visible text of the first round's rendered build report;
  *   roundTags   tag names inside that build report;
- *   views       per open log, the label of its pressed Preview/Raw button;
- *   mdCount     number of rendered-markdown boxes (build reports + log previews).
+ *   views       per open log or score (top to bottom), its pressed Preview/Raw button;
+ *   mdCount     number of rendered-markdown boxes (build reports + log/score previews);
+ *   scoreButtons the show/hide score buttons; scoreLabels  the label next to each;
+ *   scoreTags   tag names inside the open score's preview (empty when none is open).
  */
 function snapshot() {
   const body = byId["detail-body"];
@@ -265,6 +288,8 @@ function snapshot() {
   const meta = all.find(e => e.className === "meta");
   const round = all.find(e => e.className === "round");
   const roundMd = round ? round.descendants().find(e => e.className === "md") : null;
+  const scoreRows = all.filter(e => e.tagName === "DIV" && e.className === "score");
+  const scoreMd = scoreRows.flatMap(r => r.descendants()).find(e => e.className === "md");
   return {
     tags: [...new Set(all.map(e => e.tagName))].sort(),
     anchors: all.filter(e => e.tagName === "A").map(e => ({
@@ -281,6 +306,9 @@ function snapshot() {
       text: c.textContent,
     })),
     logButtons: all.filter(e => e.tagName === "BUTTON" && e.className === "log").map(e => e.textContent),
+    scoreButtons: all.filter(e => e.tagName === "BUTTON" && e.className === "score").map(e => e.textContent),
+    scoreLabels: all.filter(e => e.className === "label").map(e => e.textContent),
+    scoreTags: scoreMd ? [...new Set(scoreMd.descendants().map(e => e.tagName))].sort() : [],
     rounds: all.filter(e => e.className === "round").length,
     pres: all.filter(e => e.tagName === "PRE").map(e => e.textContent),
   };
@@ -295,7 +323,13 @@ function logButton(name) {
     e => e.tagName === "BUTTON" && e.className === "log" && e.textContent.endsWith(" " + name));
 }
 
-/** Find the Preview or Raw button of the n-th open log (0 = the first open log). */
+/** Find the show/hide button of one score, by scorer name. */
+function scoreButton(scorer) {
+  return byId["detail-body"].descendants().find(
+    e => e.tagName === "BUTTON" && e.className === "score" && e.textContent.endsWith(" score " + scorer));
+}
+
+/** Find the Preview or Raw button of the n-th open item (0 = the first open log or score). */
 function viewButton(n, label) {
   const views = byId["detail-body"].descendants().filter(e => e.className === "views")[n];
   return views && views.children.find(b => b.textContent === label);
@@ -363,13 +397,24 @@ async function main() {
   ctx.renderDetail(WITH);
   const closedRedraw = snapshot();
 
-  // Job WITHOUT rounds and logs.
+  // Scores (issue #28). The markdown log is still open (in Preview) below the Scores.
+  // 6. Open the job-quality score: it must start in Preview and fetch the score URL.
+  const beforeScore = fetched.length;
+  const scoreOpen = await clickAndRedraw(ctx, scoreButton("job-quality"), "score button");
+  const scoreFetched = fetched.slice(beforeScore);
+  // 7. Switch the score (the 1st open item: Scores sit above Logs) to Raw.
+  const scoreRaw = await clickAndRedraw(ctx, viewButton(0, "Raw"), "score Raw button");
+  // 8. Close it with the same button.
+  const scoreClosed = await clickAndRedraw(ctx, scoreButton("job-quality"), "score hide button");
+
+  // Job WITHOUT rounds, scores and logs.
   ctx.renderDetail(WITHOUT);
   const without = snapshot();
 
   process.stdout.write(JSON.stringify({
     logText: LOG_TEXT, mdLog: MD_LOG, card, with: withBefore, clickFetched, withAfterClick,
-    mdOpen, mdRaw, mdRawRedraw, mdPreview, closed, closedRedraw, without,
+    mdOpen, mdRaw, mdRawRedraw, mdPreview, closed, closedRedraw,
+    scoreMd: SCORE_MD, scoreFetched, scoreOpen, scoreRaw, scoreClosed, without,
   }, null, 1) + "\n");
 }
 

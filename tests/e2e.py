@@ -510,7 +510,9 @@ def test_dashboard_render():
     clicks through the logs (open, second log, Preview/Raw, redraw, close) and prints JSON.
     Here we check that JSON. Issue #26 checks: the build report is rendered as markdown,
     HTML in reports and logs stays text, only http(s) links become links, the log button
-    toggles, and Preview/Raw works and survives a redraw.
+    toggles, and Preview/Raw works and survives a redraw. Issue #28 checks: the Scores
+    section has one row per scorer with its label, a score opens (in Preview, as markdown),
+    switches to Raw and closes, HTML in a score stays text, and an empty job says "no scores yet".
     Without `node` on PATH (e.g. a Windows dev box) we print "skip" and return.
     The gate container has node, so the gate always runs this check.
     """
@@ -627,12 +629,48 @@ def test_dashboard_render():
             sys.exit(f"FAIL: closing a log ({name}): {snap!r}")
     print("ok   a log opens and closes with the same button, also after a redraw")
 
-    # Without rounds and logs: a clear note instead of an empty or broken section.
-    if "no rounds yet" not in wo["text"] or "no logs yet" not in wo["text"]:
-        sys.exit(f"FAIL: empty job misses 'no rounds yet' / 'no logs yet': {wo['text']!r}")
-    if wo["logButtons"] or wo["rounds"]:
-        sys.exit(f"FAIL: empty job shows rounds or log buttons: {wo!r}")
-    print("ok   a job without rounds and logs says so")
+    # Issue #28, AC1: a Scores section with one button per scorer and its label next to it.
+    # A score without a label shows "—". The section sits between Rounds and Logs.
+    if w["scoreButtons"] != ["show score job-quality", "show score spec-quality"] \
+            or w["scoreLabels"] != ["approve", "—"]:
+        sys.exit(f"FAIL: score rows: {w['scoreButtons']!r} {w['scoreLabels']!r}")
+    t = w["text"]
+    if not (t.index("Rounds") < t.index("Scores") < t.index("show score job-quality") < t.index("Logs")):
+        sys.exit(f"FAIL: Scores section is not between Rounds and Logs: {t!r}")
+    print("ok   the Scores section lists each scorer with its label")
+
+    # Issue #28, AC2: a score opens with its button, fetches the score URL, starts in
+    # Preview (rendered markdown), switches to Raw (the exact text) and closes again.
+    so, sr, sc = r["scoreOpen"], r["scoreRaw"], r["scoreClosed"]
+    if r["scoreFetched"] != ["/api/jobs/001-with/scores/job-quality.md"]:
+        sys.exit(f"FAIL: clicking the score button fetched {r['scoreFetched']!r}")
+    if so["scoreButtons"] != ["hide score job-quality", "show score spec-quality"] \
+            or so["views"] != ["Preview", "Preview"] or "H5" not in so["scoreTags"] or "STRONG" not in so["scoreTags"]:
+        sys.exit(f"FAIL: opened score is not shown as markdown in Preview: {so!r}")
+    if sr["views"] != ["Raw", "Preview"] or r["scoreMd"] not in sr["pres"]:
+        sys.exit(f"FAIL: score Raw view: {sr!r}")
+    if sc["scoreButtons"] != ["show score job-quality", "show score spec-quality"] \
+            or sc["views"] != ["Preview"] or r["scoreMd"] in sc["pres"]:
+        sys.exit(f"FAIL: closing a score: {sc!r}")
+    print("ok   a score opens in Preview as markdown, switches to Raw and closes")
+
+    # Issue #28, safety: HTML in a score stays text, in Preview and Raw.
+    for name, snap in (("score preview", so), ("score raw", sr), ("score closed", sc)):
+        bad = [t for t in snap["tags"] if t in ("SCRIPT", "IMG", "IFRAME", "STYLE")]
+        if bad or snap["onAttrs"]:
+            sys.exit(f"FAIL: panel ({name}) has HTML from the input: tags {bad!r}, on-attrs {snap['onAttrs']!r}")
+    for want in ("<script>alert(1)</script>", "<img src=x onerror=alert(1)>"):
+        if want not in so["text"]:
+            sys.exit(f"FAIL: score preview does not show {want!r} as text")
+    print("ok   HTML in a score is shown as text, never as elements")
+
+    # Without rounds, scores and logs: a clear note instead of an empty or broken section.
+    for want in ("no rounds yet", "no scores yet", "no logs yet"):
+        if want not in wo["text"]:
+            sys.exit(f"FAIL: empty job misses {want!r}: {wo['text']!r}")
+    if wo["logButtons"] or wo["rounds"] or wo["scoreButtons"]:
+        sys.exit(f"FAIL: empty job shows rounds, score or log buttons: {wo!r}")
+    print("ok   a job without rounds, scores and logs says so")
 
     # Readable metadata line: every part is its own element, so the CSS flex gap
     # puts space between them. Bare text next to bare text would glue together
@@ -649,8 +687,10 @@ def test_dashboard(proj):
     """Start dashboard.py (--port 0) on the finished test project's jobs and poke at it over HTTP.
 
     Checks: the page and its security headers, the job list, one job's details, one log,
-    path-traversal attempts (must give 400/404), a wrong Host header (400), a broken job.json
-    (skipped, not a crash), and a clean stop on Ctrl+C (Ctrl+Break on Windows).
+    the scores (issue #28: list with labels, fetch, 2 MB cut, refused names and symlinks,
+    a job without scores), path-traversal attempts (must give 400/404), a wrong Host header
+    (400), a broken job.json (skipped, not a crash), and a clean stop on Ctrl+C (Ctrl+Break
+    on Windows).
     The server process is always stopped, also when a check fails.
     """
     print("== dashboard")
@@ -663,6 +703,37 @@ def test_dashboard(proj):
     if r.returncode == 0 or "jobs folder not found" not in (r.stderr or ""):
         sys.exit(f"FAIL: dashboard with a missing jobs folder: exit {r.returncode} {r.stderr!r}")
     print("ok   dashboard refuses a missing jobs folder with a clear message")
+
+    # Extra score files in job 1 (issue #28). The fake judges already wrote
+    # scores/job-quality.md ("LABEL: approve"). We add hostile and edge cases:
+    #   big.md       bigger than the cap: must be listed and served cut (start kept);
+    #   Bad_Name.md  a name that does not match the pattern: neither listed nor served;
+    #   outside.md   a symlink to a file outside factory/jobs;
+    #   leak.md      a symlink to ../job.json (inside factory/jobs, but not in scores/).
+    # Both symlinks must be neither listed nor served. Making a symlink can fail on Windows
+    # without extra rights; then we skip only the symlink checks.
+    # DASH_SCORE_CAP in dashboard.py (2 MB). We do not import the dashboard for it:
+    # the test talks to it over HTTP only, like the page does.
+    cap = 2 * 1024 * 1024
+    job1 = next(d for d in sorted((proj / "factory/jobs").iterdir()) if d.name.startswith("001-"))
+    sdir = job1 / "scores"
+    (sdir / "big.md").write_text("LABEL: approve\n" + "x" * (cap + 100), encoding="utf-8")
+    (sdir / "Bad_Name.md").write_text("LABEL: approve\n", encoding="utf-8")
+    (proj / "secret.md").write_text("LABEL: secret\nsecret\n", encoding="utf-8")
+    try:
+        (sdir / "outside.md").symlink_to(proj / "secret.md")
+        (sdir / "leak.md").symlink_to(pathlib.Path("..") / "job.json")
+        symlinks = True
+    except OSError:
+        symlinks = False
+        print("skip score symlink checks: cannot make symlinks here (Windows without rights?)")
+    extra = [sdir / n for n in ("big.md", "Bad_Name.md", "outside.md", "leak.md")] + [proj / "secret.md"]
+    # Every test job has scores, so we move the scores/ folder of the last job aside for a
+    # moment: that job must then give "scores": []. We put it back in the `finally` below,
+    # together with removing the extra files, because later tests run the factory again.
+    no_scores = sorted(d for d in (proj / "factory/jobs").iterdir() if (d / "scores").is_dir())[-1]
+    parked = no_scores / "scores-parked-by-test"
+    (no_scores / "scores").rename(parked)
 
     # On Windows the child gets its own process group, so we can send it Ctrl+Break
     # without hitting this test process. On Linux/macOS we send SIGINT (= Ctrl+C).
@@ -738,6 +809,33 @@ def test_dashboard(proj):
             sys.exit(f"FAIL: log fetch: {st} {body[:80]!r}")
         print("ok   a log can be fetched as plain text")
 
+        # Scores (issue #28): the list in the details, with the LABEL value from each file.
+        listed = {s["name"]: s for s in d.get("scores", [])}
+        want = {"name": "job-quality.md", "scorer": "job-quality", "label": "approve"}
+        if listed.get("job-quality.md") != want or "big.md" not in listed:
+            sys.exit(f"FAIL: /api/jobs/{jid} scores: {d.get('scores')}")
+        for hidden in ("Bad_Name.md", "outside.md", "leak.md"):
+            if hidden in listed:
+                sys.exit(f"FAIL: {hidden} must not be listed: {d['scores']}")
+        print("ok   /api/jobs/<id> lists score files with their label, not bad names or symlinks")
+
+        # One score as plain text; a big one is cut to the first `cap` bytes with a note on top.
+        st, h, body = get(f"/api/jobs/{jid}/scores/job-quality.md")
+        if st != 200 or not body.startswith("LABEL:") or not h["Content-Type"].startswith("text/plain"):
+            sys.exit(f"FAIL: score fetch: {st} {body[:80]!r}")
+        st, _, body = get(f"/api/jobs/{jid}/scores/big.md")
+        note, _, rest = body.partition("\n")
+        if st != 200 or not note.startswith("[score file is") or not rest.startswith("LABEL: approve") \
+                or len(rest.encode("utf-8")) != cap:
+            sys.exit(f"FAIL: big score: {st} {note!r} {len(rest)}")
+        print("ok   a score can be fetched as plain text; a big one is cut with a note")
+
+        # A job without a scores/ folder gives an empty list, not an error.
+        st, _, body = get(f"/api/jobs/{no_scores.name}")
+        if st != 200 or json.loads(body).get("scores") != []:
+            sys.exit(f"FAIL: job without scores: {st} {body[:200]}")
+        print("ok   a job without scores/ gives an empty scores list")
+
         # Traversal attempts and unknown names. None may read a file; all must give 400 or 404.
         bad = {
             "/api/jobs/..": 400,
@@ -752,6 +850,15 @@ def test_dashboard(proj):
             f"/api/jobs/{jid}/logs/%2Fetc%2Fpasswd": 400,
             f"/api/jobs/{jid}/logs/nope-round9.log": 404,
             f"/api/jobs/{jid}/logs/../../job.json": 404,   # extra path steps: no route matches
+            f"/api/jobs/{jid}/scores/..%2Fjob.json": 400,
+            f"/api/jobs/{jid}/scores/..%5Cjob.json": 400,
+            f"/api/jobs/{jid}/scores/%2Fetc%2Fpasswd": 400,
+            f"/api/jobs/{jid}/scores/..": 400,
+            f"/api/jobs/{jid}/scores/Bad_Name.md": 400,    # exists, but the name does not match
+            f"/api/jobs/{jid}/scores/nope.md": 404,
+            **({f"/api/jobs/{jid}/scores/outside.md": 400,   # symlink to outside factory/jobs
+                f"/api/jobs/{jid}/scores/leak.md": 400}      # symlink to ../job.json
+               if symlinks else {}),
             "/api/jobs/099-broken": 404,                      # exists, but job.json is unreadable
             "/nope": 404,
         }
@@ -768,6 +875,10 @@ def test_dashboard(proj):
             sys.exit(f"FAIL: Host check: evil={st} localhost={st_ok}")
         print("ok   a foreign Host header is refused")
     finally:
+        # Undo the score setup from above, so later tests see the jobs as the factory left them.
+        parked.rename(no_scores / "scores")
+        for f in extra:
+            f.unlink(missing_ok=True)
         # Ctrl+C (Ctrl+Break on Windows) must stop the server cleanly: exit 0, no traceback.
         no_console = False
         if proc.poll() is None:
