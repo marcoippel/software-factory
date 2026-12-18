@@ -5,6 +5,9 @@ It speaks the same subcommands as adapters/platform/github.py, but keeps all
 issues, comments and pull requests in one JSON file. The path of that file
 comes from the FAKE_DB environment variable. The test can read the file
 afterwards to check what the orchestrator did (for example: are all PRs drafts?).
+
+`pr-feedback <pr-url>` answers with the list the test put in db["pr_feedback"][<pr-url>]
+(an empty list when there is none), so the test controls what "a human wrote on the PR".
 """
 import json, os, sys
 
@@ -44,6 +47,9 @@ elif cmd == "pr-create":
     db["prs"].append({"head": a[0], "base": a[1], "title": a[2], "draft": True})
     save()
     print(f"https://example.test/pr/{len(db['prs'])}")
+elif cmd == "pr-feedback":
+    # a[0] = PR URL. Already in the normalised shape the real adapter prints.
+    print(json.dumps(db.get("pr_feedback", {}).get(a[0], [])))
 elif cmd in ("pr-comment", "ensure-labels"):
     pass  # nothing to remember; the tests do not look at these
 else:

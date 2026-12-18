@@ -32,6 +32,9 @@ Subcommands, run from the repository root. See `github.py` for the reference imp
 - `comment <n> <file>`, `label <n> add|remove <name>`
 - `pr-create <branch> <base> <title> <body-file>` -> prints the URL of a **draft** PR
 - `pr-comment <pr-url> <file>`, `ensure-labels <name>...`
+- `pr-feedback <pr-url>` -> JSON `[{author,created_at,kind,body,path?}]`: everything people wrote on the PR.
+  `kind` is `comment` (conversation), `review` (review body) or `review-comment` (inline, with the file `path`).
+  `created_at` is an ISO 8601 time. Used when a human adds the `changes_requested` label to a `ready` job.
 
 The orchestrator itself only pushes `factory/*` branches and never merges.
 

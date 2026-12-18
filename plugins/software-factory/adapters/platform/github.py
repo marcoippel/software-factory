@@ -13,10 +13,16 @@ Contract (see adapters/README.md). Subcommands:
   label <n> add|remove <name>
   pr-create <branch> <base> <title> <body-file>   create a DRAFT pull request, print its URL
   pr-comment <pr-url> <file>
+  pr-feedback <pr-url>                 JSON list [{author,created_at,kind,body,path?}] of everything
+                                       people wrote on the PR: conversation comments (kind "comment"),
+                                       review bodies ("review") and inline review comments
+                                       ("review-comment", these also carry the file `path`)
   ensure-labels <name>...              create labels if missing
 
 Exit code: 0 on success, the `gh` exit code when `gh` fails, 64 for an unknown subcommand.
 """
+import json
+import re
 import subprocess
 import sys
 
@@ -33,6 +39,54 @@ def gh(*args, quiet=False):
     r = subprocess.run(["gh", *args], stdout=subprocess.DEVNULL if quiet else None)
     if r.returncode:
         sys.exit(r.returncode)
+
+
+def gh_out(*args) -> str:
+    """Run `gh` and return its stdout as text, instead of passing it straight through.
+
+    Needed when we must reshape gh's answer before printing it (pr-feedback).
+    gh's error messages still go to stderr. If gh fails we stop with its exit code.
+    """
+    r = subprocess.run(["gh", *args], stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    if r.returncode:
+        sys.exit(r.returncode)
+    return r.stdout
+
+
+def pr_feedback(url: str) -> list:
+    """Collect what people wrote on a pull request, in one normalised shape.
+
+    GitHub keeps this in three places, and each uses its own field names:
+      - conversation comments and review bodies come from `gh pr view --json`
+        (camelCase: createdAt / submittedAt, author.login);
+      - inline review comments (on a line of code) come from the REST API
+        (snake_case: created_at, user.login, path).
+    We turn all of them into {author, created_at, kind, body} (+ path for inline ones),
+    so the orchestrator does not need to know these GitHub details.
+    The URL must look like https://github.com/<owner>/<repo>/pull/<number>; anything
+    else stops with exit code 2.
+    """
+    m = re.match(r"https?://[^/]+/([^/]+)/([^/]+)/pull/(\d+)", url)
+    if not m:
+        print(f"pr-feedback: not a pull request URL: {url}", file=sys.stderr)
+        sys.exit(2)
+    owner, repo, number = m.groups()
+    view = json.loads(gh_out("pr", "view", url, "--json", "comments,reviews") or "{}")
+    login = lambda a: (a or {}).get("login") or ""  # a deleted user has no author object
+    out = [{"author": login(c.get("author")), "created_at": c.get("createdAt"),
+            "kind": "comment", "body": c.get("body") or ""} for c in view.get("comments") or []]
+    out += [{"author": login(r.get("author")), "created_at": r.get("submittedAt"),
+             "kind": "review", "body": r.get("body") or ""} for r in view.get("reviews") or []]
+    # --paginate fetches every page. With --jq, gh prints one compact JSON object per
+    # line, even across pages, which is easier to read back than glued-together arrays.
+    inline = gh_out("api", f"repos/{owner}/{repo}/pulls/{number}/comments", "--paginate",
+                    "--jq", ".[] | {author: .user.login, created_at: .created_at, body: .body, path: .path}")
+    for line in inline.splitlines():
+        if line.strip():
+            c = json.loads(line)
+            out.append({"author": c.get("author") or "", "created_at": c.get("created_at"),
+                        "kind": "review-comment", "body": c.get("body") or "", "path": c.get("path")})
+    return out
 
 
 def main(argv):
@@ -60,6 +114,9 @@ def main(argv):
         gh("pr", "create", "--draft", "--head", a[0], "--base", a[1], "--title", a[2], "--body-file", a[3])
     elif cmd == "pr-comment":
         gh("pr", "comment", a[0], "--body-file", a[1], quiet=True)
+    elif cmd == "pr-feedback":
+        # Our own JSON (not gh's), so the orchestrator gets the same shape on every platform.
+        print(json.dumps(pr_feedback(a[0])))
     elif cmd == "ensure-labels":
         # --force makes this safe to run again: it updates a label that exists instead of failing.
         for label in a:
