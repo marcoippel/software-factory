@@ -10,12 +10,14 @@
     4. The markdown renderer: renderMarkdown() (blocks) and mdInline() (bold, code, links),
        plus looksLikeMarkdown(), a cheap guess used to pick a log's first view.
     5. renderBoard(): the columns and the cards.
-    6. openDetail() / renderDetail(): the side panel with timeline, rounds and logs.
-    7. toggleLog() / logView(): open and close a log, and switch it between Preview and Raw.
+    6. openDetail() / renderDetail(): the side panel with timeline, rounds, scores and logs.
+    7. toggleItem() / itemView(): open and close a log or a score, and switch it between
+       Preview and Raw. Logs and scores share this one code path.
     8. refresh(): runs on load and every 10 seconds; shows "offline" when the server is gone.
 
-  Safety: job titles, notes, build text and logs come from issues and AI agents, so they are
-  untrusted. They are always shown as text (text nodes / textContent), never via innerHTML.
+  Safety: job titles, notes, build text, scores (label and explanation) and logs come from
+  issues and AI agents, so they are untrusted. They are always shown as text (text nodes / textContent),
+  never via innerHTML.
   The markdown renderer follows the same rule: it only makes a fixed set of elements
   (headings, lists, bold, code, ...) with el(), and puts the untrusted words inside them as
   text. So an HTML tag like "<b>" in a build report stays the three characters "<b>".
@@ -76,8 +78,12 @@
   .round { border: 1px solid var(--line); border-radius: 5px; padding: 8px; margin-bottom: 8px; }
   pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line);
         border-radius: 4px; padding: 8px; margin: 6px 0; max-height: 50vh; overflow: auto; font-size: 12px; }
-  button.log { margin: 2px 6px 2px 0; }
-  /* Rendered markdown (build report, log preview). Headings are h4-h6 on purpose: they sit
+  button.log, button.score { margin: 2px 6px 2px 0; }
+  /* The LABEL value next to a score's button, e.g. "approve". A small monospace badge.
+     No text-transform: the value is shown exactly as the scorer wrote it. */
+  .score .label { font-family: ui-monospace, monospace; font-size: 12px; background: var(--bg);
+                  border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+  /* Rendered markdown (build report, log and score preview). Headings are h4-h6 on purpose: they sit
      below the panel's own h2/h3, and the "#detail h3" uppercase style does not touch them. */
   .md { margin: 6px 0; word-break: break-word; }
   .md h4 { font-size: 15px; margin: 10px 0 4px; }
@@ -367,7 +373,7 @@ async function getJSON(url) {
   return r.json();
 }
 
-/** GET a text reply (a log) from our server. Throws on a network error or a non-200 status. */
+/** GET a text reply (a log or a score) from our server. Throws on a network error or a non-200 status. */
 async function getText(url) {
   const r = await fetch(url, {cache: "no-store"});
   if (!r.ok) throw new Error(url + ": HTTP " + r.status);
@@ -420,7 +426,7 @@ function closeDetail() {
 
 /**
  * (Re)load the open job's details and redraw the panel. Does nothing when the panel is closed.
- * Open logs stay open, in the view the user picked: that state lives in `openLogs`
+ * Open logs and scores stay open, in the view the user picked: that state lives in `openItems`
  * (not in the old DOM nodes), and renderDetail() draws the panel again from it.
  * On a network error the panel shows the error message instead.
  */
@@ -435,20 +441,24 @@ async function loadDetail() {
   }
 }
 
-// The logs the user has opened, per job: job id -> Map(log name -> entry).
+// The logs and scores the user has opened, per job: job id -> Map(key -> entry).
+// The key is the kind plus the file name, e.g. "logs/builder-round1.log" or
+// "scores/job-quality.md", so a log and a score can never be mixed up.
 // An entry is a plain object {text, error, mode}:
-//   text:  the log text, or null while it is still loading;
+//   text:  the file's text, or null while it is still loading;
 //   error: the error message when loading failed, else null;
 //   mode:  "preview" (rendered markdown) or "raw" (the exact text in a <pre>).
 // We keep DATA here, not DOM nodes. The panel is drawn fresh from it on every redraw,
-// so the 10-second refresh keeps each log open (or closed) and in the same view.
-// A log that is not in the map is closed.
-const openLogs = new Map();
+// so the 10-second refresh keeps each log or score open (or closed) and in the same view.
+// An item that is not in the map is closed.
+const openItems = new Map();
 
 /**
  * Fill the side panel from one job's details (the reply of /api/jobs/<id>):
- * title, state, risk, PR, timeline, rounds (with the build report rendered as markdown)
- * and one "show log" / "hide log" button per log, with the open logs under their buttons.
+ * title, state, risk, PR, timeline, rounds (with the build report rendered as markdown),
+ * one "show score" / "hide score" row per score file (with its LABEL value next to the button)
+ * and one "show log" / "hide log" button per log. Open scores and logs sit under their buttons.
+ * `d.scores` may be missing (an older server); then we treat it as "no scores".
  */
 function renderDetail(d) {
   const timeline = el("ol", {class: "timeline"}, d.history.map(h =>
@@ -463,18 +473,30 @@ function renderDetail(d) {
         : "—"),
       // The build report is markdown: render it (safely, see renderMarkdown()).
       r.build ? el("div", {class: "md"}, renderMarkdown(r.build)) : el("div", {class: "note"}, "no build report"))) : [el("p", {class: "note"}, "no rounds yet")];
-  if (!openLogs.has(d.id)) openLogs.set(d.id, new Map());
-  const shown = openLogs.get(d.id);
+  if (!openItems.has(d.id)) openItems.set(d.id, new Map());
+  const shown = openItems.get(d.id);
+  const scoreList = d.scores || [];
+  const scores = scoreList.length ? scoreList.map(s => {
+    // Same toggle as a log: "show score" when closed, "hide score" when open.
+    // The label (e.g. "approve") sits next to the button, so you see the grade without
+    // opening it. It is untrusted text from an AI agent, so it goes in as a text node.
+    const entry = shown.get("scores/" + s.name);
+    const btn = el("button", {class: "score", "aria-expanded": entry ? "true" : "false",
+                              onclick: () => toggleItem(d.id, "scores", s.name)},
+                   (entry ? "hide score " : "show score ") + s.scorer);
+    return el("div", {class: "score"}, btn, el("span", {class: "label"}, s.label || "—"),
+              entry ? itemView(entry) : null);
+  }) : [el("p", {class: "note"}, "no scores yet")];
   const logs = d.logs.length ? d.logs.map(name => {
     // One button that toggles: "show log" when closed, "hide log" when open.
     // aria-expanded tells a screen reader whether the log under it is open.
-    const entry = shown.get(name);
+    const entry = shown.get("logs/" + name);
     const btn = el("button", {class: "log", "aria-expanded": entry ? "true" : "false",
-                              onclick: () => toggleLog(d.id, name)},
+                              onclick: () => toggleItem(d.id, "logs", name)},
                    (entry ? "hide log " : "show log ") + name);
-    return el("div", {}, btn, entry ? logView(entry) : null);
+    return el("div", {}, btn, entry ? itemView(entry) : null);
   }) : [el("p", {class: "note"}, "no logs yet")];
-  // `rounds` and `logs` are ARRAYS of elements, so we spread them ("...rounds").
+  // `rounds`, `scores` and `logs` are ARRAYS of elements, so we spread them ("...rounds").
   // Unlike el(), replaceChildren() does not flatten arrays: it turns an array into
   // text, and the panel would show "[object HTMLDivElement]" (issue #20).
   //
@@ -488,49 +510,55 @@ function renderDetail(d) {
        el("span", {}, d.has_spec ? "spec written" : "no spec yet")),
     el("h3", {}, "Timeline"), timeline,
     el("h3", {}, "Rounds"), ...rounds,
+    el("h3", {}, "Scores"), ...scores,
     el("h3", {}, "Logs"), ...logs);
 }
 
 /**
- * Open or close one log (the click on its "show log" / "hide log" button).
- * Closing: forget the entry and redraw; the log is gone from the panel.
- * Opening: store a new "loading" entry, redraw, fetch the log, then pick its first view
- * (Preview when it looks like markdown, else Raw) and redraw again.
- * On a fetch error the entry gets the error message, which the panel shows instead of the log.
+ * Open or close one log or score (the click on its "show ..." / "hide ..." button).
+ * In: the job id, the kind ("logs" or "scores", which is also the folder name in the URL)
+ * and the file name. The fetched URL is /api/jobs/<id>/<kind>/<name>.
+ * Closing: forget the entry and redraw; the item is gone from the panel.
+ * Opening: store a new "loading" entry, redraw, fetch the text, then pick its first view
+ * and redraw again. A score always starts in Preview (it is written as markdown). A log
+ * starts in Preview only when it looks like markdown, else in Raw.
+ * On a fetch error the entry gets the error message, which the panel shows instead of the text.
  *
  * Why we write only into our own `entry` object: the fetch can take a while. If the user
- * closes the log meanwhile (or closes and opens it again), the map no longer holds this
- * entry. The late answer then changes an object nobody shows, so it cannot reopen a log
+ * closes the item meanwhile (or closes and opens it again), the map no longer holds this
+ * entry. The late answer then changes an object nobody shows, so it cannot reopen an item
  * the user just closed.
  */
-async function toggleLog(id, name) {
-  const shown = openLogs.get(id);
-  if (shown.has(name)) {
-    shown.delete(name);
+async function toggleItem(id, kind, name) {
+  const shown = openItems.get(id);
+  const key = kind + "/" + name;
+  if (shown.has(key)) {
+    shown.delete(key);
     loadDetail();
     return;
   }
   const entry = {text: null, error: null, mode: "raw"};
-  shown.set(name, entry);
+  shown.set(key, entry);
   loadDetail();
   try {
-    const text = await getText("/api/jobs/" + encodeURIComponent(id) + "/logs/" + encodeURIComponent(name));
+    const text = await getText("/api/jobs/" + encodeURIComponent(id) + "/" + encodeURIComponent(kind) +
+                               "/" + encodeURIComponent(name));
     entry.text = text;
-    entry.mode = looksLikeMarkdown(text) ? "preview" : "raw";
+    entry.mode = kind === "scores" || looksLikeMarkdown(text) ? "preview" : "raw";
   } catch (e) {
     entry.error = String(e.message);
   }
-  if (shown.get(name) === entry) loadDetail();   // only redraw when this entry is still shown
+  if (shown.get(key) === entry) loadDetail();   // only redraw when this entry is still shown
 }
 
 /**
- * The body of one open log: a Preview / Raw switch and the log itself.
- * In: the log's entry from `openLogs`. Out: one element.
+ * The body of one open log or score: a Preview / Raw switch and the text itself.
+ * In: the item's entry from `openItems`. Out: one element.
  * Raw shows the exact text in a <pre> (as text, never HTML). Preview renders it as markdown.
  * The active button has aria-pressed="true". A click stores the choice in the entry and
  * redraws, so the choice also survives the next refresh.
  */
-function logView(entry) {
+function itemView(entry) {
   const viewButton = (mode, label) => el("button", {
     class: "view", "aria-pressed": entry.mode === mode ? "true" : "false",
     onclick: () => { entry.mode = mode; loadDetail(); },
