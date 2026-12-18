@@ -1,49 +1,65 @@
 # Spec: show the scorers' explanations in the dashboard detail panel (issue #28)
 
 ## What and why
-The factory writes one explanation file per scorer (judge): `factory/jobs/<id>/scores/<slug>.md`.
-Its first line is `LABEL: <value>`, the rest says why. The dashboard side panel shows the timeline,
-rounds and logs, but not these files. So today you cannot see *why* a job got `score=1.00` without
-opening the folder on disk. This change adds a read-only **Scores** section to the panel.
+The factory writes one file per scorer (judge) in `factory/jobs/<id>/scores/<slug>.md`. Line 1 is
+`LABEL: <value>`; the rest explains why the judge chose that label. The dashboard shows rounds and
+logs, but not these files. To learn *why* a job got e.g. `score=1.00` you must open the folder by
+hand. This change adds a read-only **Scores** section to the side panel, built the same way as the
+Logs section (#20, #26).
+
+## User-visible behaviour
+- The side panel gets a section **Scores**, after Rounds and before Logs.
+- One row per score file on disk (`job-quality`, `spec-quality`, and any custom scorer from
+  `factory/scorers/<slug>/`), sorted by name.
+- Each row has a toggle button `show score <slug>` / `hide score <slug>` (`aria-expanded`), and the
+  label value from the `LABEL:` line next to it, visible without opening (e.g. `approve`).
+  No LABEL line → `—`.
+- An open score shows a Preview/Raw switch (same as logs). It opens in **Preview** (rendered with
+  the #26 markdown renderer). Open/closed state and the chosen view survive the 10 s refresh.
+- A job without `scores/` or with no valid score files shows `no scores yet`, without error.
+
+## API
+- `GET /api/jobs/<id>` adds `scores`: a list of `{"name": "<slug>.md", "scorer": "<slug>",
+  "label": "<value>" | null}`. Only names that the score endpoint would accept are listed.
+- `GET /api/jobs/<id>/scores/<name>` returns the file as `text/plain; charset=utf-8`.
+  Errors: bad name, traversal, or a symlink that leaves `scores/` or `factory/jobs` → 400 JSON;
+  valid name but no such file → 404 JSON.
+- Size cap 2 MB per file (same constant as logs). Larger files are cut and a one-line note says so.
+
+## Safety requirements
+- Names come from disk and from the URL: strict pattern `DASH_SCORE = [a-z0-9-]+\.md` (fullmatch).
+- The resolved file must sit directly in the job's resolved `scores/` folder and inside the
+  resolved `factory/jobs` folder (same two checks as `dash_log`). Symlinks that point outside are
+  refused, and are not listed.
+- The content is never executed as HTML: text nodes only via `el()`/`renderMarkdown()`; the CSP
+  stays unchanged. The label value is shown as text and is length-capped.
+- The dashboard stays read-only (GET only, no writes).
 
 ## Acceptance criteria
-1. `GET /api/jobs/<id>` returns a `scores` list. One item per file directly in `scores/` whose name
-   matches `DASH_SCORE` (`[a-z0-9-]+\.md`) and that resolves to a regular file directly inside that
-   `scores/` folder (and inside `factory/jobs`). Item: `{"name": "job-quality.md", "slug":
-   "job-quality", "label": "good" | null}`. Sorted by name. No `scores/` folder → `[]`, no error.
-2. `label` is read with the same `_field(text, "LABEL")` the orchestrator uses, from at most the
-   first 4 KB of the file, and cut to 40 characters. Missing → `null`.
-3. `GET /api/jobs/<id>/scores/<name>` returns the text as `text/plain`. Same checks as the log
-   endpoint: bad name (pattern, `..`, `/`, `\`, `%2F`) → 400; a symlink that resolves outside
-   `scores/` or outside `factory/jobs` → 400; valid name but no file → 404.
-4. A score file larger than 2 MB (`DASH_LOG_CAP`) is cut: the reply holds the **first** 2 MB plus a
-   one-line note that it was cut.
-5. The panel shows a **Scores** heading below Rounds and above Logs. Per item: one button
-   `show score <slug>` / `hide score <slug>` (with `aria-expanded`), and the label value next to it,
-   visible without opening. A job with no scores shows `no scores yet`.
-6. Opening a score fetches it and shows it rendered as markdown (the #26 renderer) with a
-   Preview/Raw switch; Preview is the first view. Open/closed state and the chosen view survive
-   the 10-second refresh, like logs. HTML in a score file stays text; only http(s) links are links.
-7. All scorers on disk are shown (also `spec-quality` and project scorers from
-   `factory/scorers/<slug>/`), because the list comes from the folder, not from a fixed list.
-8. The dashboard stays read-only (GET only). No change to `bin/factory` or the file format.
-9. Tests: `tests/dashboard-render.js` and `tests/e2e.py` cover AC1–AC7, including the API and the
-   refusals (`..`, path, bad pattern, symlink outside `factory/jobs`). `python3 tests/e2e.py` and
-   `python factory/checks.py` pass. New code has English "Jip and Janneke" comments (CLAUDE.md).
+1. A job with scores shows a Scores section with one item per scorer and its label value.
+2. A score opens and closes with its button and is rendered as markdown; Preview/Raw works and
+   survives a redraw. HTML in a score (`<script>`, `<img onerror>`) stays text.
+3. The API refuses `..`, encoded `/` or `\`, names not matching the pattern, and a symlink pointing
+   outside `scores/` / `factory/jobs` (400), and an unknown valid name (404). Tested.
+4. A file over 2 MB is cut with a note. Tested.
+5. A job without `scores/` gives `"scores": []` from the API and `no scores yet` in the UI.
+6. Tests added to `tests/dashboard-render.js` and `tests/e2e.py` (UI and API). `python3 tests/e2e.py`
+   and `python factory/checks.py` pass.
+7. New and changed code has English "Jip and Janneke" comments; no stale comments (CLAUDE.md).
 
-## Assumptions (no one could be asked)
-- A1. Name pattern `[a-z0-9-]+\.md`, as in the intake. A project scorer whose folder name has other
-  characters (e.g. `_` or capitals) is not listed. Safe default; the orchestrator's own `slug()`
-  only makes `[a-z0-9-]`.
-- A2. The label shown is the raw `LABEL:` text from the file (as the issue asks), not the number
-  from `job.json`. It is untrusted, so it is shown as text only and cut to 40 characters.
-- A3. A big score file is cut at the **start** (keep the head), unlike logs (keep the tail),
-  because the label and the explanation start at the top.
-- A4. Reading the label for the list only reads 4 KB per file, after the same resolve checks as the
-  file endpoint, so listing never reads a file outside `scores/`.
-- A5. Preview is the first view for a score (it is always markdown), so no guess is needed.
-- A6. Placement: Scores directly above Logs (the issue allows "above or next to").
+## Assumptions (no one to ask; answered from issue, intake and code)
+- A1. Scorer slugs are lowercase kebab-case (`[a-z0-9-]+`), like the plugin's scorers and the
+  orchestrator's `slug()`. A file with another name is simply not listed (fail closed).
+- A2. The label is read from the file (as the issue asks), not from `job.json`. Reading uses the
+  dashboard's existing `_field()` on the first lines only; surrounding backticks/quotes are
+  stripped like the orchestrator does. Shown as text, cut to 40 characters.
+- A3. Scores open in Preview by default (they are markdown by design); the user can switch to Raw.
+- A4. For a too-large score file we keep the **start** of the file (the LABEL line and the
+  explanation start there), unlike logs which keep the end. The note says which part is shown.
+- A5. "Under Rounds and above or next to Logs" → placed between Rounds and Logs.
+- A6. The numeric score from `job.json` is not shown; the issue asks for the label value only.
 
 ## Out of scope
-- Showing scores on the board cards, sorting/filtering by score, or the numbers from `job.json`.
-- Any change to how scorers run or write their files; any write action in the dashboard.
+- Changing how the orchestrator writes scores, the `job.json` schema, or the scorers themselves.
+- Showing scores on the board cards. Any write action. Protected paths (`factory/**`, workflows,
+  `Dockerfile`, `requirements*.txt`).
