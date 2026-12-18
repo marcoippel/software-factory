@@ -5,15 +5,23 @@
 
   Reading guide for the script below:
     1. el(): the one helper that builds DOM nodes. It only ever adds TEXT, never HTML.
-    2. getJSON() / getText(): fetch from our own server.
-    3. renderBoard(): the columns and the cards.
-    4. openDetail() / renderDetail(): the side panel with timeline, rounds and logs.
-    5. refresh(): runs on load and every 10 seconds; shows "offline" when the server is gone.
+    2. isHttpUrl() / prLink(): the one check that decides whether a URL may become a link.
+    3. getJSON() / getText(): fetch from our own server.
+    4. The markdown renderer: renderMarkdown() (blocks) and mdInline() (bold, code, links),
+       plus looksLikeMarkdown(), a cheap guess used to pick a log's first view.
+    5. renderBoard(): the columns and the cards.
+    6. openDetail() / renderDetail(): the side panel with timeline, rounds and logs.
+    7. toggleLog() / logView(): open and close a log, and switch it between Preview and Raw.
+    8. refresh(): runs on load and every 10 seconds; shows "offline" when the server is gone.
 
   Safety: job titles, notes, build text and logs come from issues and AI agents, so they are
   untrusted. They are always shown as text (text nodes / textContent), never via innerHTML.
-  A PR link is only clickable when it starts with http:// or https://. The server's
-  Content-Security-Policy blocks everything except this page's own script and fetch().
+  The markdown renderer follows the same rule: it only makes a fixed set of elements
+  (headings, lists, bold, code, ...) with el(), and puts the untrusted words inside them as
+  text. So an HTML tag like "<b>" in a build report stays the three characters "<b>".
+  A link (a PR link, or [text](url) in markdown) is only clickable when it starts with
+  http:// or https://. The server's Content-Security-Policy blocks everything except this
+  page's own script and fetch(), as a second line of defence.
 -->
 <html lang="en">
 <head>
@@ -69,6 +77,22 @@
   pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line);
         border-radius: 4px; padding: 8px; margin: 6px 0; max-height: 50vh; overflow: auto; font-size: 12px; }
   button.log { margin: 2px 6px 2px 0; }
+  /* Rendered markdown (build report, log preview). Headings are h4-h6 on purpose: they sit
+     below the panel's own h2/h3, and the "#detail h3" uppercase style does not touch them. */
+  .md { margin: 6px 0; word-break: break-word; }
+  .md h4 { font-size: 15px; margin: 10px 0 4px; }
+  .md h5 { font-size: 14px; margin: 8px 0 4px; }
+  .md h6 { font-size: 13px; margin: 8px 0 4px; }
+  .md p { margin: 4px 0; }
+  .md ul, .md ol { margin: 4px 0; padding-left: 22px; }
+  .md code { font-family: ui-monospace, monospace; font-size: 12px; background: var(--bg);
+             border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+  /* Inside a code block the <pre> already has the box, so the inner <code> gets none. */
+  .md pre code { border: 0; padding: 0; background: none; }
+  .logview { margin: 2px 0 8px; }
+  .views button { font-size: 11px; margin: 2px 4px 0 0; }
+  /* The active Preview/Raw button looks pressed. */
+  .views button[aria-pressed="true"] { font-weight: 600; outline: 2px solid #4a7dff; }
   a { color: #4a7dff; }
 </style>
 </head>
@@ -115,11 +139,21 @@ function el(tag, attrs, ...children) {
   return node;
 }
 
+/**
+ * True when `s` may become a clickable link: it must start with http:// or https://
+ * (upper or lower case). Everything else, like "javascript:..." or "data:...", is refused,
+ * because a click on such a link would run code or show a page made by the attacker.
+ * This is the ONE place that makes that choice; prLink() and the markdown links both use it.
+ */
+function isHttpUrl(s) {
+  return /^https?:\/\//i.test(String(s));
+}
+
 /** A PR link as a node: a real link only for http(s) URLs, otherwise plain text (or nothing). */
 function prLink(pr) {
   if (!pr) return null;
   // Only http(s) may become a link. "javascript:..." or other schemes stay harmless text.
-  if (/^https?:\/\//i.test(pr)) {
+  if (isHttpUrl(pr)) {
     return el("a", {href: pr, target: "_blank", rel: "noopener noreferrer", onclick: e => e.stopPropagation()}, "PR");
   }
   return el("span", {}, "PR: " + pr);
@@ -129,6 +163,199 @@ function prLink(pr) {
 function riskBadge(risk) {
   const known = ["low", "medium", "high"].includes(risk);
   return el("span", {class: "badge" + (known ? " " + risk : "")}, risk || "?");
+}
+
+// ---------------------------------------------------------------- markdown renderer
+//
+// Build reports (and some logs) are markdown. This small renderer shows the common parts
+// nicely: headings, paragraphs, flat lists, code blocks, and inside a line `code`,
+// **bold**, *italic* and [text](url) links. Anything else simply stays text.
+//
+// Safety rules (the text is untrusted, see the note at the top of the file):
+//   - Every element is made with el(), and the tag names are fixed in this code.
+//     No tag or attribute name ever comes from the text.
+//   - Every piece of the text goes into el() as a string, so it becomes a TEXT node.
+//   - The only attribute that comes from the text is a link's href, and only after
+//     isHttpUrl() said yes. setAttribute() stores it as a plain value; it cannot "break out".
+//   - No innerHTML, no insertAdjacentHTML, no DOMParser.
+//   - It never throws on odd input: broken syntax just falls back to plain text.
+
+// A line that opens or closes a code block: three backticks, maybe after some spaces.
+const MD_FENCE = /^\s*```/;
+// "# Title" up to "###### Title": hashes, at least one space, then the heading text.
+const MD_HEADING = /^(#{1,6})\s+(.*)$/;
+// A bullet item: "-", "*" or "+", at least one space, then the item text.
+const MD_BULLET = /^\s*[-*+]\s+(.*)$/;
+// A numbered item: digits, "." or ")", at least one space, then the item text.
+const MD_NUMBERED = /^\s*(\d+)[.)]\s+(.*)$/;
+// A link at the current position: [label](url). The url may not hold spaces or ")".
+// The "y" (sticky) flag makes the regex match only exactly at lastIndex, so we do not
+// have to copy the rest of the line for every "[" we meet.
+const MD_LINK = /\[([^\]\n]*)\]\(([^)\s]*)\)/y;
+
+/** True for a letter or digit. Used so that "_" inside snake_case_names is not italic. */
+const isWordChar = c => c !== undefined && /[A-Za-z0-9]/.test(c);
+
+/**
+ * Turn one paragraph (or heading, or list item) into inline pieces.
+ * In:  a string. Out: an array of strings and elements, ready to pass to el().
+ * We walk the text from left to right once. At each character we try, in this order:
+ * a `code span`, a [link](url), **bold** / __bold__, *italic* / _italic_.
+ * When a marker has no partner (e.g. a lone "*"), it is kept as a normal character.
+ * Bold, italic and link labels are rendered again by this same function (recursion);
+ * code spans are not, so their content is always exactly the literal text.
+ */
+function mdInline(s) {
+  const out = [];
+  let buf = "";   // plain text collected so far; becomes one text node
+  const flush = () => { if (buf) { out.push(buf); buf = ""; } };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "`") {
+      // A code span runs to the next backtick. An empty pair "``" is just text.
+      const end = s.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flush();
+        out.push(el("code", {}, s.slice(i + 1, end)));
+        i = end + 1;
+        continue;
+      }
+    } else if (c === "[") {
+      MD_LINK.lastIndex = i;
+      const m = MD_LINK.exec(s);
+      if (m) {
+        if (isHttpUrl(m[2])) {
+          flush();
+          out.push(el("a", {href: m[2], target: "_blank", rel: "noopener noreferrer"}, mdInline(m[1])));
+        } else {
+          // Not http(s) (javascript:, data:, relative, empty): keep the WHOLE "[text](url)"
+          // as text, so the user can still see what was written, but nothing is clickable.
+          buf += m[0];
+        }
+        i += m[0].length;
+        continue;
+      }
+    } else if ((c === "*" || c === "_") && s[i + 1] === c) {
+      // Bold: "**" or "__" up to the same marker again, with something in between.
+      const end = s.indexOf(c + c, i + 2);
+      if (end > i + 2) {
+        flush();
+        out.push(el("strong", {}, mdInline(s.slice(i + 2, end))));
+        i = end + 2;
+        continue;
+      }
+    } else if ((c === "*" || c === "_") && s[i + 1] !== undefined && s[i + 1] !== " ") {
+      // Italic: one "*" or "_" up to the next same character. "* " is not an opener
+      // (that is how "a * b" stays text). For "_" the markers may not touch a word,
+      // so names like snake_case_name stay text.
+      const end = s.indexOf(c, i + 1);
+      const okUnderscore = c !== "_" || (!isWordChar(s[i - 1]) && !isWordChar(s[end + 1]));
+      if (end > i + 1 && okUnderscore) {
+        flush();
+        out.push(el("em", {}, mdInline(s.slice(i + 1, end))));
+        i = end + 1;
+        continue;
+      }
+    }
+    buf += c;
+    i++;
+  }
+  flush();
+  return out;
+}
+
+/** True when this line starts a block of its own (so it ends a running paragraph). */
+function mdStartsBlock(line) {
+  return MD_FENCE.test(line) || MD_HEADING.test(line) || MD_BULLET.test(line) || MD_NUMBERED.test(line);
+}
+
+/**
+ * Turn markdown text into an array of block elements (h4-h6, p, ul, ol, pre).
+ * In:  any value; it is made into a string first. Out: an array of nodes for el().
+ * We walk the lines once, top to bottom. Each kind of block takes as many lines as it needs
+ * and then the loop goes on after them. A very large text makes many nodes; that is fine
+ * for a build report, and for logs the Preview is opt-in (Raw stays one text node).
+ */
+function renderMarkdown(text) {
+  // "\r\n" (Windows line ends) would leave a "\r" at the end of every line; drop it.
+  const lines = String(text === null || text === undefined ? "" : text).replace(/\r/g, "").split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (MD_FENCE.test(line)) {
+      // Code block: everything up to the closing fence, as literal text. A fence that is
+      // never closed runs to the end of the text (we never throw on broken input).
+      const code = [];
+      i++;
+      while (i < lines.length && !MD_FENCE.test(lines[i])) code.push(lines[i++]);
+      i++;   // skip the closing fence (past the end is fine: the loop just stops)
+      out.push(el("pre", {}, el("code", {}, code.join("\n"))));
+      continue;
+    }
+    const h = MD_HEADING.exec(line);
+    if (h) {
+      // "#" -> h4, "##" -> h5, "###" and deeper -> h6 (see the CSS note on .md).
+      // Optional closing hashes ("## Title ##") are dropped, like in normal markdown.
+      let title = h[2].trimEnd();
+      const stripped = title.replace(/#+$/, "");
+      if (stripped === "" || stripped.endsWith(" ")) title = stripped.trimEnd();
+      out.push(el("h" + Math.min(3 + h[1].length, 6), {}, mdInline(title)));
+      i++;
+      continue;
+    }
+    if (MD_BULLET.test(line) || MD_NUMBERED.test(line)) {
+      // A list: this line and all following lines of the SAME kind. Lists are flat:
+      // an indented item is just another item of the same list.
+      const numbered = !MD_BULLET.test(line);
+      const re = numbered ? MD_NUMBERED : MD_BULLET;
+      const items = [];
+      let first = null;
+      let m;
+      while (i < lines.length && (m = re.exec(lines[i]))) {
+        if (numbered && first === null) first = m[1];
+        items.push(el("li", {}, mdInline(numbered ? m[2] : m[1])));
+        i++;
+      }
+      // "start" keeps the first number (a list may begin at 3). It is digits only, so safe.
+      // parseInt also drops leading zeros and very long numbers turn into a plain number.
+      const attrs = numbered && first !== "1" ? {start: String(parseInt(first, 10))} : {};
+      out.push(el(numbered ? "ol" : "ul", attrs, items));
+      continue;
+    }
+    if (line.trim() === "") { i++; continue; }   // a blank line only separates blocks
+    // A paragraph: this line and the next ones until a blank line or another block.
+    // The lines are joined with a space, as in normal markdown.
+    const para = [];
+    while (i < lines.length && lines[i].trim() !== "" && (para.length === 0 || !mdStartsBlock(lines[i]))) {
+      para.push(lines[i].trim());
+      i++;
+    }
+    out.push(el("p", {}, mdInline(para.join(" "))));
+  }
+  return out;
+}
+
+// How many lines looksLikeMarkdown() reads. Logs can be megabytes; the first 200 lines are
+// plenty to see whether a text starts with headings or lists, and keep the guess instant.
+const MD_SNIFF_LINES = 200;
+
+/**
+ * A cheap guess: does this text look like markdown? Used only to pick the first view of a
+ * log (Preview or Raw). A wrong guess does no harm: the user can switch with one click.
+ * In: the log text. Out: true when, in the first MD_SNIFF_LINES lines, there is a heading
+ * or a code fence, or at least two list items plus some **bold** or a `code span`.
+ */
+function looksLikeMarkdown(text) {
+  const lines = String(text).split("\n", MD_SNIFF_LINES).map(l => l.replace(/\r$/, ""));
+  let items = 0;
+  for (const line of lines) {
+    if (/^#{1,6}\s+\S/.test(line) || MD_FENCE.test(line)) return true;
+    if (MD_BULLET.test(line) || MD_NUMBERED.test(line)) items++;
+  }
+  const head = lines.join("\n");
+  return items >= 2 && (head.includes("**") || /`[^`\n]+`/.test(head));
 }
 
 /** GET a JSON reply from our server. Throws on a network error or a non-200 status. */
@@ -190,8 +417,10 @@ function closeDetail() {
 }
 
 /**
- * (Re)load the open job's details. A log that is open stays open: we keep its <pre>
- * so a refresh does not throw away what the user is reading.
+ * (Re)load the open job's details and redraw the panel. Does nothing when the panel is closed.
+ * Open logs stay open, in the view the user picked: that state lives in `openLogs`
+ * (not in the old DOM nodes), and renderDetail() draws the panel again from it.
+ * On a network error the panel shows the error message instead.
  */
 async function loadDetail() {
   if (!openId) return;
@@ -204,10 +433,21 @@ async function loadDetail() {
   }
 }
 
-// The logs the user has opened, per job: log name -> the <pre> node showing it.
+// The logs the user has opened, per job: job id -> Map(log name -> entry).
+// An entry is a plain object {text, error, mode}:
+//   text:  the log text, or null while it is still loading;
+//   error: the error message when loading failed, else null;
+//   mode:  "preview" (rendered markdown) or "raw" (the exact text in a <pre>).
+// We keep DATA here, not DOM nodes. The panel is drawn fresh from it on every redraw,
+// so the 10-second refresh keeps each log open (or closed) and in the same view.
+// A log that is not in the map is closed.
 const openLogs = new Map();
 
-/** Fill the side panel: title, state, risk, PR, timeline, rounds and one "show log" button per log. */
+/**
+ * Fill the side panel from one job's details (the reply of /api/jobs/<id>):
+ * title, state, risk, PR, timeline, rounds (with the build report rendered as markdown)
+ * and one "show log" / "hide log" button per log, with the open logs under their buttons.
+ */
 function renderDetail(d) {
   const timeline = el("ol", {class: "timeline"}, d.history.map(h =>
     el("li", {}, (h.from || "?") + " → " + (h.to || "?") + "  ",
@@ -219,12 +459,18 @@ function renderDetail(d) {
       el("div", {}, "Reviews: ", Object.keys(r.reviews).length
         ? Object.entries(r.reviews).map(([role, v], i) => [i ? ", " : "", role + " ", el("span", {class: v}, v)])
         : "—"),
-      r.build ? el("pre", {}, r.build) : el("div", {class: "note"}, "no build report"))) : [el("p", {class: "note"}, "no rounds yet")];
+      // The build report is markdown: render it (safely, see renderMarkdown()).
+      r.build ? el("div", {class: "md"}, renderMarkdown(r.build)) : el("div", {class: "note"}, "no build report"))) : [el("p", {class: "note"}, "no rounds yet")];
   if (!openLogs.has(d.id)) openLogs.set(d.id, new Map());
   const shown = openLogs.get(d.id);
   const logs = d.logs.length ? d.logs.map(name => {
-    const btn = el("button", {class: "log", onclick: () => showLog(d.id, name)}, "show log " + name);
-    return el("div", {}, btn, shown.get(name) || null);
+    // One button that toggles: "show log" when closed, "hide log" when open.
+    // aria-expanded tells a screen reader whether the log under it is open.
+    const entry = shown.get(name);
+    const btn = el("button", {class: "log", "aria-expanded": entry ? "true" : "false",
+                              onclick: () => toggleLog(d.id, name)},
+                   (entry ? "hide log " : "show log ") + name);
+    return el("div", {}, btn, entry ? logView(entry) : null);
   }) : [el("p", {class: "note"}, "no logs yet")];
   // `rounds` and `logs` are ARRAYS of elements, so we spread them ("...rounds").
   // Unlike el(), replaceChildren() does not flatten arrays: it turns an array into
@@ -243,16 +489,57 @@ function renderDetail(d) {
     el("h3", {}, "Logs"), ...logs);
 }
 
-/** Fetch one log and show it in a scrollable <pre> under its button (as text, never HTML). */
-async function showLog(id, name) {
-  const pre = el("pre", {}, "loading…");
-  openLogs.get(id).set(name, pre);
+/**
+ * Open or close one log (the click on its "show log" / "hide log" button).
+ * Closing: forget the entry and redraw; the log is gone from the panel.
+ * Opening: store a new "loading" entry, redraw, fetch the log, then pick its first view
+ * (Preview when it looks like markdown, else Raw) and redraw again.
+ * On a fetch error the entry gets the error message, which the panel shows instead of the log.
+ *
+ * Why we write only into our own `entry` object: the fetch can take a while. If the user
+ * closes the log meanwhile (or closes and opens it again), the map no longer holds this
+ * entry. The late answer then changes an object nobody shows, so it cannot reopen a log
+ * the user just closed.
+ */
+async function toggleLog(id, name) {
+  const shown = openLogs.get(id);
+  if (shown.has(name)) {
+    shown.delete(name);
+    loadDetail();
+    return;
+  }
+  const entry = {text: null, error: null, mode: "raw"};
+  shown.set(name, entry);
   loadDetail();
   try {
-    pre.textContent = await getText("/api/jobs/" + encodeURIComponent(id) + "/logs/" + encodeURIComponent(name));
+    const text = await getText("/api/jobs/" + encodeURIComponent(id) + "/logs/" + encodeURIComponent(name));
+    entry.text = text;
+    entry.mode = looksLikeMarkdown(text) ? "preview" : "raw";
   } catch (e) {
-    pre.textContent = String(e.message);
+    entry.error = String(e.message);
   }
+  if (shown.get(name) === entry) loadDetail();   // only redraw when this entry is still shown
+}
+
+/**
+ * The body of one open log: a Preview / Raw switch and the log itself.
+ * In: the log's entry from `openLogs`. Out: one element.
+ * Raw shows the exact text in a <pre> (as text, never HTML). Preview renders it as markdown.
+ * The active button has aria-pressed="true". A click stores the choice in the entry and
+ * redraws, so the choice also survives the next refresh.
+ */
+function logView(entry) {
+  const viewButton = (mode, label) => el("button", {
+    class: "view", "aria-pressed": entry.mode === mode ? "true" : "false",
+    onclick: () => { entry.mode = mode; loadDetail(); },
+  }, label);
+  let body;
+  if (entry.text === null) body = el("pre", {}, entry.error || "loading…");   // not loaded (yet)
+  else if (entry.mode === "preview") body = el("div", {class: "md"}, renderMarkdown(entry.text));
+  else body = el("pre", {}, entry.text);
+  return el("div", {class: "logview"},
+    el("div", {class: "views"}, viewButton("preview", "Preview"), viewButton("raw", "Raw")),
+    body);
 }
 
 /**
