@@ -3,6 +3,8 @@
 
 Three issues: happy path, failing checks, and a change to a protected path.
 After they finish, the scorers (judge agents) must have graded each one, without changing its state.
+At the end the read-only dashboard (its own program, dashboard.py) is started on a free port
+and checked over HTTP.
 
 How the test works, in short:
   1. Build a throw-away git project in a temp folder, with a "bare" repo as its origin
@@ -18,12 +20,17 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 FACTORY = HERE.parent / "plugins/software-factory/bin/factory"  # the script under test
+# The dashboard is a separate program. The orchestrator does not know it, so we start it by its own path.
+DASHBOARD = HERE.parent / "plugins/software-factory/dashboard/dashboard.py"
 
 
 def run(*cmd, cwd=None, check=True, **kw):
@@ -187,7 +194,153 @@ def test(t):
     assert db["prs"], "no PR created"
     assert all(p["draft"] for p in db["prs"]), "PR not draft"
     print("ok   PRs are drafts:", len(db["prs"]))
+
+    test_dashboard(proj)
     print("ALL OK")
+
+
+def test_dashboard(proj):
+    """Start dashboard.py (--port 0) on the finished test project's jobs and poke at it over HTTP.
+
+    Checks: the page and its security headers, the job list, one job's details, one log,
+    path-traversal attempts (must give 400/404), a wrong Host header (400), a broken job.json
+    (skipped, not a crash), and a clean stop on Ctrl+C (Ctrl+Break on Windows).
+    The server process is always stopped, also when a check fails.
+    """
+    print("== dashboard")
+    # A half-written job.json must be skipped, not break the list.
+    (proj / "factory/jobs/099-broken").mkdir()
+    (proj / "factory/jobs/099-broken/job.json").write_text("{not json")
+
+    # A missing jobs folder (in a container: the volume is not mounted) must stop at once with a clear message.
+    r = run(sys.executable, DASHBOARD, "--jobs", str(proj / "no-such-folder"), "--port", "0", check=False)
+    if r.returncode == 0 or "jobs folder not found" not in (r.stderr or ""):
+        sys.exit(f"FAIL: dashboard with a missing jobs folder: exit {r.returncode} {r.stderr!r}")
+    print("ok   dashboard refuses a missing jobs folder with a clear message")
+
+    # On Windows the child gets its own process group, so we can send it Ctrl+Break
+    # without hitting this test process. On Linux/macOS we send SIGINT (= Ctrl+C).
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    proc = subprocess.Popen([sys.executable, str(DASHBOARD), "--jobs", str(proj / "factory/jobs"), "--port", "0"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            creationflags=flags)
+    try:
+        # The first stdout line is "dashboard: http://127.0.0.1:<port>/" (port 0 = any free port).
+        line = proc.stdout.readline().strip()
+        if not line.startswith("dashboard: http://127.0.0.1:"):
+            proc.kill()
+            sys.exit(f"FAIL: dashboard did not start: {line!r}\n{proc.stderr.read()}")
+        base = line.split(" ", 1)[1].rstrip("/")
+
+        def get(path, host=None):
+            """GET base+path. Returns (status, headers, body text); HTTP errors are returned, not raised."""
+            req = urllib.request.Request(base + path, headers={"Host": host} if host else {})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.headers, r.read().decode("utf-8")
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read().decode("utf-8")
+
+        # The page, with its security headers.
+        st, h, body = get("/")
+        if st != 200 or "<html" not in body or "default-src 'none'" not in (h["Content-Security-Policy"] or "") \
+                or h["X-Content-Type-Options"] != "nosniff" or h["Cache-Control"] != "no-store":
+            sys.exit(f"FAIL: dashboard page: {st} {dict(h)}")
+        # Job text must be shown as text. The comments may mention innerHTML; code would write ".innerHTML".
+        if ".innerHTML" in body:
+            sys.exit("FAIL: the dashboard page must not use innerHTML")
+        print("ok   dashboard serves the page with CSP, nosniff and no-store")
+
+        # The job list: the three jobs (the broken one skipped) and all twelve states in order.
+        st, _, body = get("/api/jobs")
+        data = json.loads(body)
+        # The dashboard keeps its own copy of the state names (it may not import the orchestrator).
+        # Read the real list from bin/factory, so the two cannot drift apart unnoticed.
+        # Loading bin/factory only defines things; main() runs only when it is started as a script.
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("factory_under_test", str(FACTORY))
+        orchestrator = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(orchestrator)
+        want_states = list(orchestrator.TRANSITIONS)
+        if st != 200 or data["states"] != want_states or not data.get("generated"):
+            sys.exit(f"FAIL: /api/jobs states: {st} {data.get('states')}")
+        ids = [j["id"] for j in data["jobs"]]
+        if len(ids) != 3 or any(set(j) != {"id", "issue", "title", "state", "risk", "round", "pr"} for j in data["jobs"]):
+            sys.exit(f"FAIL: /api/jobs jobs: {data['jobs']}")
+        first = next(j for j in data["jobs"] if j["issue"] == 1)
+        if first["state"] != "ready" or not (first["pr"] or "").startswith("http"):
+            sys.exit(f"FAIL: /api/jobs job 1: {first}")
+        print("ok   /api/jobs lists 3 jobs (broken job.json skipped) and the 12 states")
+
+        # One job's details: history, rounds with gate and reviews, and the log names.
+        jid = first["id"]
+        st, _, body = get(f"/api/jobs/{jid}")
+        d = json.loads(body)
+        r1 = d["rounds"][0] if d.get("rounds") else {}
+        if st != 200 or not d["history"] or r1.get("round") != 1 or r1.get("gate") != "PASS" \
+                or r1.get("reviews") != {"code": "PASS"} or "Built it." not in (r1.get("build") or "") \
+                or "builder-round1.log" not in d["logs"] or d["has_spec"] is not True:
+            sys.exit(f"FAIL: /api/jobs/{jid}: {st} {d}")
+        print("ok   /api/jobs/<id> gives history, rounds (gate, reviews) and logs")
+
+        # One log: the orchestrator writes "exit <code>" on the first line of every log.
+        st, h, body = get(f"/api/jobs/{jid}/logs/builder-round1.log")
+        if st != 200 or not body.startswith("exit") or not h["Content-Type"].startswith("text/plain"):
+            sys.exit(f"FAIL: log fetch: {st} {body[:80]!r}")
+        print("ok   a log can be fetched as plain text")
+
+        # Traversal attempts and unknown names. None may read a file; all must give 400 or 404.
+        bad = {
+            "/api/jobs/..": 400,
+            "/api/jobs/%2e%2e": 400,
+            f"/api/jobs/{jid}%2F..%2F..": 400,
+            "/api/jobs/%5Cetc": 400,
+            "/api/jobs/%2Fetc%2Fpasswd": 400,
+            "/api/jobs/C:%5Cwindows": 400,
+            "/api/jobs/999-nope": 404,
+            f"/api/jobs/{jid}/logs/..%2F..%2Fjob.json": 400,
+            f"/api/jobs/{jid}/logs/..%5Cjob.json": 400,
+            f"/api/jobs/{jid}/logs/%2Fetc%2Fpasswd": 400,
+            f"/api/jobs/{jid}/logs/nope-round9.log": 404,
+            f"/api/jobs/{jid}/logs/../../job.json": 404,   # extra path steps: no route matches
+            "/api/jobs/099-broken": 404,                      # exists, but job.json is unreadable
+            "/nope": 404,
+        }
+        for path, want in bad.items():
+            st, _, body = get(path)
+            if st != want or "error" not in json.loads(body):
+                sys.exit(f"FAIL: {path} gave {st}, want {want}: {body[:200]}")
+        print(f"ok   {len(bad)} traversal / unknown-name requests are refused")
+
+        # DNS-rebinding guard: on loopback only localhost / 127.0.0.1 / [::1] are accepted as Host.
+        st, _, _ = get("/api/jobs", host="evil.example:80")
+        st_ok, _, _ = get("/api/jobs", host="localhost:8000")
+        if st != 400 or st_ok != 200:
+            sys.exit(f"FAIL: Host check: evil={st} localhost={st_ok}")
+        print("ok   a foreign Host header is refused")
+    finally:
+        # Ctrl+C (Ctrl+Break on Windows) must stop the server cleanly: exit 0, no traceback.
+        no_console = False
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            except OSError:
+                # Windows without a console (e.g. a detached service) cannot send Ctrl+Break.
+                # Then we can only kill the server, and cannot check the clean stop here.
+                no_console = True
+                proc.kill()
+        try:
+            out, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            sys.exit("FAIL: dashboard did not stop on Ctrl+C")
+    if no_console:
+        print("skip clean-stop check: no console to send Ctrl+Break to (Windows)")
+        return
+    if proc.returncode != 0 or "Traceback" in err:
+        sys.exit(f"FAIL: dashboard stop: exit {proc.returncode}\n{err[-800:]}")
+    print("ok   dashboard stops cleanly on Ctrl+C")
 
 
 main()

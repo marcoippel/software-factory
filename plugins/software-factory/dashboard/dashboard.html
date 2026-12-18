@@ -1,0 +1,271 @@
+<!doctype html>
+<!--
+  Factory dashboard: a read-only Kanban board of the factory's jobs.
+  Served by dashboard.py, which sits next to this file (it is a program of its own).
+
+  Reading guide for the script below:
+    1. el(): the one helper that builds DOM nodes. It only ever adds TEXT, never HTML.
+    2. getJSON() / getText(): fetch from our own server.
+    3. renderBoard(): the columns and the cards.
+    4. openDetail() / renderDetail(): the side panel with timeline, rounds and logs.
+    5. refresh(): runs on load and every 10 seconds; shows "offline" when the server is gone.
+
+  Safety: job titles, notes, build text and logs come from issues and AI agents, so they are
+  untrusted. They are always shown as text (text nodes / textContent), never via innerHTML.
+  A PR link is only clickable when it starts with http:// or https://. The server's
+  Content-Security-Policy blocks everything except this page's own script and fetch().
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Factory dashboard</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #dde1e7;
+    --low: #2e7d32; --medium: #b26a00; --high: #c62828; --pass: #2e7d32; --fail: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #15181e; --panel: #1f242c; --text: #e6e8ec; --muted: #9aa3af; --line: #343b46;
+            --low: #66bb6a; --medium: #ffb74d; --high: #ef5350; --pass: #66bb6a; --fail: #ef5350; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; gap: 16px; align-items: baseline; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; }
+  #status { color: var(--muted); }
+  #status.offline { color: var(--fail); font-weight: 600; }
+  /* The board scrolls sideways: 12+ columns never fit on a laptop screen. */
+  #board { display: grid; grid-auto-flow: column; grid-auto-columns: 220px; gap: 10px;
+           padding: 12px 16px; overflow-x: auto; height: calc(100vh - 46px); }
+  .col { background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+         display: flex; flex-direction: column; min-height: 0; }
+  .col h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; margin: 0;
+            padding: 8px 10px; border-bottom: 1px solid var(--line); color: var(--muted); }
+  .cards { padding: 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .card { border: 1px solid var(--line); border-radius: 5px; padding: 8px; cursor: pointer;
+          background: var(--bg); }
+  .card:hover, .card:focus { outline: 2px solid #4a7dff; }
+  .card .title { font-weight: 600; margin: 2px 0 6px; word-break: break-word; }
+  .meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: 12px; }
+  .badge { border-radius: 3px; padding: 0 5px; color: #fff; font-size: 11px; background: var(--muted); }
+  .badge.low { background: var(--low); } .badge.medium { background: var(--medium); }
+  .badge.high { background: var(--high); }
+  .PASS { color: var(--pass); font-weight: 600; } .FAIL, .CHANGES { color: var(--fail); font-weight: 600; }
+  /* The detail panel slides over the right side of the board. */
+  #detail { position: fixed; top: 0; right: 0; width: min(640px, 100vw); height: 100vh; overflow-y: auto;
+            background: var(--panel); border-left: 1px solid var(--line); padding: 14px 18px;
+            box-shadow: -4px 0 16px rgba(0,0,0,.15); }
+  #detail[hidden] { display: none; }
+  #detail h2 { margin: 0 30px 6px 0; font-size: 17px; word-break: break-word; }
+  #detail h3 { font-size: 13px; margin: 16px 0 6px; text-transform: uppercase; color: var(--muted); }
+  #close { position: absolute; top: 10px; right: 12px; border: 0; background: none; color: var(--text);
+           font-size: 20px; cursor: pointer; }
+  ol.timeline { padding-left: 18px; margin: 0; }
+  ol.timeline li { margin-bottom: 4px; }
+  .note { color: var(--muted); word-break: break-word; }
+  .round { border: 1px solid var(--line); border-radius: 5px; padding: 8px; margin-bottom: 8px; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line);
+        border-radius: 4px; padding: 8px; margin: 6px 0; max-height: 50vh; overflow: auto; font-size: 12px; }
+  button.log { margin: 2px 6px 2px 0; }
+  a { color: #4a7dff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Factory dashboard</h1>
+  <span id="status">loading…</span>
+</header>
+<main id="board"></main>
+<aside id="detail" hidden>
+  <button id="close" title="Close" aria-label="Close">×</button>
+  <div id="detail-body"></div>
+</aside>
+<script>
+"use strict";
+
+// How often the board asks the server for fresh data. 10 seconds is fast enough to follow
+// a running job and slow enough to be no load at all for the server.
+const POLL_MS = 10000;
+// The job whose detail panel is open (null = closed). It is refreshed together with the board.
+let openId = null;
+
+/**
+ * Build one DOM element.
+ * tag:      element name, e.g. "div".
+ * attrs:    plain attributes; "class" sets the CSS class, keys starting with "on" add an event listener.
+ * children: strings (always added as TEXT nodes, so "<b>" stays the four characters "<b>"),
+ *           nodes, null (skipped) or arrays of those.
+ * This is the only way this page makes elements, which is why we never need innerHTML.
+ */
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined) continue;
+    node.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+/** A PR link as a node: a real link only for http(s) URLs, otherwise plain text (or nothing). */
+function prLink(pr) {
+  if (!pr) return null;
+  // Only http(s) may become a link. "javascript:..." or other schemes stay harmless text.
+  if (/^https?:\/\//i.test(pr)) {
+    return el("a", {href: pr, target: "_blank", rel: "noopener noreferrer", onclick: e => e.stopPropagation()}, "PR");
+  }
+  return el("span", {}, "PR: " + pr);
+}
+
+/** A coloured risk badge. Unknown risk values get the neutral (grey) style. */
+function riskBadge(risk) {
+  const known = ["low", "medium", "high"].includes(risk);
+  return el("span", {class: "badge" + (known ? " " + risk : "")}, risk || "?");
+}
+
+/** GET a JSON reply from our server. Throws on a network error or a non-200 status. */
+async function getJSON(url) {
+  const r = await fetch(url, {cache: "no-store"});
+  if (!r.ok) throw new Error(url + ": HTTP " + r.status);
+  return r.json();
+}
+
+/** GET a text reply (a log) from our server. Throws on a network error or a non-200 status. */
+async function getText(url) {
+  const r = await fetch(url, {cache: "no-store"});
+  if (!r.ok) throw new Error(url + ": HTTP " + r.status);
+  return r.text();
+}
+
+/** Two digits, for the clock in "last update hh:mm:ss". */
+const pad = n => String(n).padStart(2, "0");
+
+/**
+ * Draw the board: one column per state, in the server's order, also when it is empty.
+ * Jobs in a state the server did not list go into an extra "other" column at the end.
+ */
+function renderBoard(data) {
+  const byState = new Map(data.states.map(s => [s, []]));
+  const other = [];
+  for (const job of data.jobs) (byState.get(job.state) || other).push(job);
+  const cols = [...byState.entries()];
+  if (other.length) cols.push(["other", other]);
+  const board = document.getElementById("board");
+  board.replaceChildren(...cols.map(([state, jobs]) =>
+    el("section", {class: "col"},
+      el("h2", {}, state.replace(/_/g, " ") + " (" + jobs.length + ")"),
+      el("div", {class: "cards"}, jobs.map(card)))));
+}
+
+/** One card: issue number, title, risk badge, round and PR link. Click (or Enter) opens the panel. */
+function card(job) {
+  const open = () => openDetail(job.id);
+  return el("div", {class: "card", tabindex: "0", onclick: open,
+                    onkeydown: e => { if (e.key === "Enter") open(); }},
+    el("div", {class: "meta"}, "#" + job.issue),
+    el("div", {class: "title"}, job.title),
+    el("div", {class: "meta"}, riskBadge(job.risk), "round " + job.round, prLink(job.pr)));
+}
+
+/** Open the side panel for one job and load its details. */
+function openDetail(id) {
+  openId = id;
+  document.getElementById("detail").hidden = false;
+  loadDetail();
+}
+
+/** Close the side panel. */
+function closeDetail() {
+  openId = null;
+  document.getElementById("detail").hidden = true;
+}
+
+/**
+ * (Re)load the open job's details. A log that is open stays open: we keep its <pre>
+ * so a refresh does not throw away what the user is reading.
+ */
+async function loadDetail() {
+  if (!openId) return;
+  const id = openId;
+  try {
+    const d = await getJSON("/api/jobs/" + encodeURIComponent(id));
+    if (id === openId) renderDetail(d);   // the user may have clicked another card meanwhile
+  } catch (e) {
+    if (id === openId) document.getElementById("detail-body").replaceChildren(el("p", {class: "note"}, String(e.message)));
+  }
+}
+
+// The logs the user has opened, per job: log name -> the <pre> node showing it.
+const openLogs = new Map();
+
+/** Fill the side panel: title, state, risk, PR, timeline, rounds and one "show log" button per log. */
+function renderDetail(d) {
+  const timeline = el("ol", {class: "timeline"}, d.history.map(h =>
+    el("li", {}, (h.from || "?") + " → " + (h.to || "?") + "  ",
+       el("span", {class: "note"}, (h.at || "") + (h.note ? " — " + h.note : "")))));
+  const rounds = d.rounds.length ? d.rounds.map(r =>
+    el("div", {class: "round"},
+      el("strong", {}, "Round " + r.round),
+      el("div", {}, "Gate: ", el("span", {class: r.gate || ""}, r.gate || "—")),
+      el("div", {}, "Reviews: ", Object.keys(r.reviews).length
+        ? Object.entries(r.reviews).map(([role, v], i) => [i ? ", " : "", role + " ", el("span", {class: v}, v)])
+        : "—"),
+      r.build ? el("pre", {}, r.build) : el("div", {class: "note"}, "no build report"))) : [el("p", {class: "note"}, "no rounds yet")];
+  if (!openLogs.has(d.id)) openLogs.set(d.id, new Map());
+  const shown = openLogs.get(d.id);
+  const logs = d.logs.length ? d.logs.map(name => {
+    const btn = el("button", {class: "log", onclick: () => showLog(d.id, name)}, "show log " + name);
+    return el("div", {}, btn, shown.get(name) || null);
+  }) : [el("p", {class: "note"}, "no logs yet")];
+  document.getElementById("detail-body").replaceChildren(
+    el("h2", {}, "#" + d.issue + " " + d.title),
+    el("div", {class: "meta"}, d.state, riskBadge(d.risk), "round " + d.round, prLink(d.pr),
+       d.has_spec ? "spec written" : "no spec yet"),
+    el("h3", {}, "Timeline"), timeline,
+    el("h3", {}, "Rounds"), rounds,
+    el("h3", {}, "Logs"), logs);
+}
+
+/** Fetch one log and show it in a scrollable <pre> under its button (as text, never HTML). */
+async function showLog(id, name) {
+  const pre = el("pre", {}, "loading…");
+  openLogs.get(id).set(name, pre);
+  loadDetail();
+  try {
+    pre.textContent = await getText("/api/jobs/" + encodeURIComponent(id) + "/logs/" + encodeURIComponent(name));
+  } catch (e) {
+    pre.textContent = String(e.message);
+  }
+}
+
+/**
+ * One poll: reload the board (and the open panel). On failure keep the old board on screen
+ * and show "offline"; the next tick simply tries again.
+ */
+async function refresh() {
+  const status = document.getElementById("status");
+  try {
+    const data = await getJSON("/api/jobs");
+    renderBoard(data);
+    const t = new Date();
+    status.textContent = "last update " + pad(t.getHours()) + ":" + pad(t.getMinutes()) + ":" + pad(t.getSeconds());
+    status.className = "";
+    await loadDetail();
+  } catch (e) {
+    status.textContent = "offline";
+    status.className = "offline";
+  }
+}
+
+document.getElementById("close").addEventListener("click", closeDetail);
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeDetail(); });
+refresh();
+setInterval(refresh, POLL_MS);
+</script>
+</body>
+</html>

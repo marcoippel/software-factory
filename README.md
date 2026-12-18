@@ -61,7 +61,58 @@ Then, in the project: fill in `factory/checks.py` (build, test, format), have `C
 4. The factory builds, runs `checks.py`, lets the reviewers look and opens a **draft PR**. You review and merge.
 5. If a question comes up (`factory:needs-info`), answer it and add `factory:answered`.
 
-`python3 <plugin>/bin/factory status` shows all jobs.
+`python3 <plugin>/bin/factory status` shows all jobs. `python3 <plugin>/dashboard/dashboard.py` shows them on a live web board (see below).
+
+## Dashboard: a live board of all jobs
+
+`dashboard.py` is a small web server of its own (Python standard library only, nothing to install). It is not part of the orchestrator: the orchestrator does not know it, and the two share only the job files on disk, which the dashboard only reads. Open the URL it prints. You see a Kanban board with one column per job state. Click a card to see the job's timeline, the result of every round (build summary, gate verdict, PASS/CHANGES per reviewer) and the raw agent logs. The page refreshes itself every 10 seconds and shows "offline" when the server is gone.
+
+```bash
+cd <your-project>                                       # the folder that holds factory/jobs
+python3 <plugin>/dashboard/dashboard.py                 # http://127.0.0.1:8000/
+python3 <plugin>/dashboard/dashboard.py --port 9000     # another port (0 = any free port)
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--jobs` | `factory/jobs` | Folder with one sub-folder per job. The program stops with a clear message when it does not exist. |
+| `--port` | `8000` | Port to listen on. |
+| `--host` | `127.0.0.1` | Address to listen on. The default only accepts connections from this machine. |
+
+Each option can also be set with an environment variable: `JOBS_DIR`, `DASHBOARD_HOST` and `DASHBOARD_PORT`. The container image uses that.
+
+Stop it with Ctrl+C. The dashboard only reads: it never changes a job and has no buttons that do.
+
+In Kubernetes the easy way is its own small image (next section). You can also run it inside a runner pod, because the runner image contains the plugin, and forward the port to your laptop:
+
+```bash
+kubectl exec -n software-factory <pod> -- python3 /app/plugins/software-factory/dashboard/dashboard.py --jobs /workspace/repo/factory/jobs
+kubectl port-forward -n software-factory <pod> 8000:8000    # then open http://localhost:8000/
+```
+
+`kubectl port-forward` reaches the pod's own loopback address, so the default `--host 127.0.0.1` works there.
+
+### Its own small image: `Dockerfile.dashboard`
+
+You do not have to exec into a runner pod. `Dockerfile.dashboard` builds a small image that only runs the dashboard. It starts `dashboard.py` directly. There is nothing of the orchestrator in it: only Python, the dashboard and its page. No git, no pyyaml, no Node, no `claude`, no .NET and no `gh`. It needs no token at all, so do not give it one. It runs as a non-root user.
+
+```bash
+docker build -f Dockerfile.dashboard -t factory-dashboard .
+docker run --rm -p 127.0.0.1:8000:8000 -e DASHBOARD_HOST=0.0.0.0 \
+    -v /path/to/the/repo/checkout:/workspace/repo:ro factory-dashboard
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `JOBS_DIR` | `/workspace/repo/factory/jobs` | The folder with the job folders. The container stops with a clear message when it is not there (the volume is not mounted). |
+| `DASHBOARD_HOST` | `127.0.0.1` | Address to listen on. Plain `docker run -p` needs `0.0.0.0` (publish the port on `127.0.0.1` only, as above). `kubectl port-forward` works with the default. |
+| `DASHBOARD_PORT` | `8000` | Port to listen on. |
+
+In Kubernetes, mount the same PVC the runner uses at `/workspace` with `readOnly: true`. The dashboard never writes, and a read-only mount makes sure of it. Reach it with `kubectl port-forward deploy/<dashboard> 8000:8000`. Do not put it behind a public Service or Ingress: there is no login.
+
+> **Warning: there is no login.** Anyone who can reach the port can read every job, including issue text and agent logs. Keep the default `--host 127.0.0.1` and use `kubectl port-forward` or an SSH tunnel. Only use `--host 0.0.0.0` on a network you trust.
+
+On loopback the server only answers requests whose `Host` header is `localhost`, `127.0.0.1` or `[::1]`. That stops another web site in your browser from reading the board through a trick DNS name (DNS rebinding).
 
 ## Scorers: a grade for every finished job
 
@@ -99,6 +150,7 @@ Good to know:
 | Harness adapter | `adapters/harness/` | Starts one agent with one AI tool (now: Claude Code; Codex is a stub). |
 | Platform adapter | `adapters/platform/` | Issues, labels, PRs (now: GitHub; Azure DevOps is a stub). |
 | Profile | `profiles/<name>/` | Checks, checklists and protected paths per technology (now: `dotnet`). |
+| Dashboard | `dashboard/dashboard.py`, `dashboard/dashboard.html` | A separate, read-only web board of the jobs. The orchestrator does not know it; they only share the job files. Runs by itself or in `Dockerfile.dashboard`. |
 | Project config | `factory/factory.yaml`, `factory/checks.py` | Everything that differs per project or customer. |
 
 A customer with a different tool or platform? Put your own adapter in `factory/adapters/<kind>/<name>.<ext>` and change one line in `factory.yaml`. See `plugins/software-factory/adapters/README.md`.

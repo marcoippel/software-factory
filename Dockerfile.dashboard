@@ -1,0 +1,69 @@
+# Dockerfile.dashboard: a small image that only runs the job dashboard.
+#
+# Why a second image?
+#   The main Dockerfile is the RUNNER. It is big (Node, the claude CLI, the .NET SDK, gh)
+#   because it must build code and talk to AI agents and GitHub. The dashboard only READS
+#   the job files and serves a web page. It needs none of that. A separate small image
+#   means: faster to pull, much less to attack, and no secrets inside.
+#
+# The dashboard is a program of its own (dashboard.py). It is not part of the orchestrator
+# and the orchestrator does not know it. So this image does not contain the orchestrator
+# either: only dashboard.py and its page.
+#
+# What goes in this image (and why):
+#   - python3        : dashboard.py uses only the Python standard library
+#   - dashboard.py and dashboard.html
+#
+# What is NOT in it, on purpose: git, pyyaml, gh, claude, .NET, and any token. The dashboard
+# never calls GitHub or an AI. Do not give this container GH_TOKEN or a Claude token.
+#
+# Where do the jobs come from?
+#   From the same volume (PVC) the runner writes to. Mount it at /workspace. Mount it
+#   READ-ONLY (`readOnly: true` in Kubernetes, `:ro` in Docker): the dashboard never writes,
+#   and the mount then guarantees it. The job folders are expected in
+#   /workspace/repo/factory/jobs (change it with the JOBS_DIR variable).
+#
+# Settings (environment variables, all optional):
+#   JOBS_DIR        the folder with one sub-folder per job   (default /workspace/repo/factory/jobs)
+#   DASHBOARD_HOST  the address to listen on                  (default 127.0.0.1)
+#   DASHBOARD_PORT  the port to listen on                     (default 8000)
+#
+# Safe by default: there is no login, so it listens on 127.0.0.1 only. That works with
+# `kubectl port-forward` (it connects from inside the pod). With plain `docker run -p` the
+# published port arrives on the container's own network address, so there you set
+# DASHBOARD_HOST=0.0.0.0 on purpose, and publish the port on 127.0.0.1 only. Never put a
+# 0.0.0.0 dashboard behind a public Service or Ingress without a login in front.
+#
+# Build and run (from the repo root):
+#   docker build -f Dockerfile.dashboard -t factory-dashboard .
+#   docker run --rm -p 127.0.0.1:8000:8000 -e DASHBOARD_HOST=0.0.0.0 \
+#       -v <path-to-repo-with-factory-jobs>:/workspace/repo:ro factory-dashboard
+
+FROM debian:bookworm-slim
+
+# Only python3. No pip, no git: dashboard.py needs neither.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# dashboard.py finds its page (dashboard.html) next to itself, so copy the whole folder.
+COPY plugins/software-factory/dashboard /app/dashboard
+
+# Do not run as root: a web server that reads files has no need for it.
+# 10001 is an arbitrary high number that no real user on a host uses. Keep it numeric:
+# Kubernetes can only check "runAsNonRoot" when it sees a number.
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin dashboard
+USER 10001
+
+# The defaults for the settings above. The job folders sit where the runner image puts them.
+ENV JOBS_DIR=/workspace/repo/factory/jobs \
+    DASHBOARD_HOST=127.0.0.1 \
+    DASHBOARD_PORT=8000
+
+EXPOSE 8000
+
+# Start the dashboard directly. If JOBS_DIR does not exist (volume not mounted) it exits at
+# once with a clear message, and Kubernetes shows that message in the pod log.
+# The exec form (a JSON list) runs python3 as the main process, so `docker stop` and
+# Kubernetes (SIGTERM) reach it directly.
+CMD ["python3", "/app/dashboard/dashboard.py"]
