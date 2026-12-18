@@ -4,7 +4,8 @@
 Three issues: happy path, failing checks, and a change to a protected path.
 After they finish, the scorers (judge agents) must have graded each one, without changing its state.
 At the end the read-only dashboard (its own program, dashboard.py) is started on a free port
-and checked over HTTP.
+and checked over HTTP. The page's own script is also run against a small fake DOM in Node
+(tests/dashboard-render.js) to check what the side panel shows; skipped when node is missing.
 Notifications go to a fake notify adapter that logs every call and then fails on purpose.
 The test checks that "spec_ready" is sent exactly once per spec that waits for sign-off,
 never when sign-off is not needed, and that a failing or missing adapter breaks nothing.
@@ -246,6 +247,7 @@ def test(t):
     print("ok   PRs are drafts:", len(db["prs"]))
 
     test_dashboard(proj)
+    test_dashboard_render()
 
     # --- Notification edge cases. They come last because they add issues 4 and 5. ---
     # The dashboard test left a broken job.json behind on purpose. `factory run` reads all
@@ -314,6 +316,69 @@ def test_telegram_format():
     if full != '✅ <b>PR ready for review</b>\nIssue #12 · T\nd\nPR: <a href="https://pr">https://pr</a>\nJob: <code>012-x</code>':
         sys.exit(f"FAIL telegram ready message changed: {full!r}")
     print("ok   telegram formats spec_ready, the old events and unknown events")
+
+
+def test_dashboard_render():
+    """Run the dashboard page's script in Node against a fake DOM and check the side panel.
+
+    Why: the HTTP checks only see the HTML file, not what its JavaScript draws.
+    Issue #20 was such a drawing bug: Rounds and Logs showed "[object HTMLDivElement]".
+    tests/dashboard-render.js renders one job WITH a round and a log and one job WITHOUT,
+    clicks the log button, and prints JSON. Here we check that JSON.
+    Without `node` on PATH (e.g. a Windows dev box) we print "skip" and return.
+    The gate container has node, so the gate always runs this check.
+    """
+    print("== dashboard render (node)")
+    node = shutil.which("node")
+    if not node:
+        print("skip dashboard render check: node not found")
+        return
+    page = HERE.parent / "plugins/software-factory/dashboard/dashboard.html"
+    proc = run(node, HERE / "dashboard-render.js", page, check=False)
+    if proc.returncode != 0:
+        sys.exit(f"FAIL: dashboard-render.js exit {proc.returncode}\n{proc.stderr[-1500:]}")
+    r = json.loads(proc.stdout)
+    w, after, wo = r["with"], r["withAfterClick"], r["without"]
+
+    # The bug itself: an array turned into text. Must never show up again.
+    for name, snap in (("with", w), ("after click", after), ("without", wo)):
+        if "[object " in snap["text"]:
+            sys.exit(f"FAIL: panel ({name}) shows '[object ...]': {snap['text']!r}")
+    print("ok   no '[object ...]' text in the side panel")
+
+    # Rounds: per round the gate, the reviews and the build report.
+    for want in ("Round 1", "Gate: PASS", "Reviews: code PASS", "Built it."):
+        if want not in w["text"]:
+            sys.exit(f"FAIL: rounds section misses {want!r}: {w['text']!r}")
+    if w["rounds"] != 1:
+        sys.exit(f"FAIL: expected 1 round box, got {w['rounds']}")
+    print("ok   rounds show gate, reviews and build report")
+
+    # Logs: one "show log ..." button per log, and clicking it opens the log.
+    if w["logButtons"] != ["show log builder-round1.log"]:
+        sys.exit(f"FAIL: log buttons: {w['logButtons']!r}")
+    if r["clickFetched"] != ["/api/jobs/001-with/logs/builder-round1.log"]:
+        sys.exit(f"FAIL: clicking the log button fetched {r['clickFetched']!r}")
+    if r["logText"] not in after["pres"] or after["logButtons"] != w["logButtons"]:
+        sys.exit(f"FAIL: opened log not shown after a redraw: {after!r}")
+    print("ok   a 'show log' button per log, and a click opens the log")
+
+    # Without rounds and logs: a clear note instead of an empty or broken section.
+    if "no rounds yet" not in wo["text"] or "no logs yet" not in wo["text"]:
+        sys.exit(f"FAIL: empty job misses 'no rounds yet' / 'no logs yet': {wo['text']!r}")
+    if wo["logButtons"] or wo["rounds"]:
+        sys.exit(f"FAIL: empty job shows rounds or log buttons: {wo!r}")
+    print("ok   a job without rounds and logs says so")
+
+    # Readable metadata line: every part is its own element, so the CSS flex gap
+    # puts space between them. Bare text next to bare text would glue together
+    # ("round 0no spec yet"), because adjacent text is one flex item.
+    for name, items, want in (("with", w["meta"], ["ready", "low", "round 1", "PR", "spec written"]),
+                              ("without", wo["meta"], ["rejected", "high", "round 0", "no spec yet"]),
+                              ("card", r["card"], ["low", "round 2"])):
+        if [i["text"] for i in items] != want or any(i["tag"] == "#text" for i in items):
+            sys.exit(f"FAIL: meta line ({name}) parts are not separate elements: {items!r}")
+    print("ok   metadata line parts are separate items (readable)")
 
 
 def test_dashboard(proj):
