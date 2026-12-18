@@ -161,7 +161,7 @@ A customer with a different tool or platform? Put your own adapter in `factory/a
 
 - Issue text goes to the agents as **quoted data**, never as instructions.
 - Only issues with the trigger label are processed; adding labels requires triage or write permissions.
-- The orchestrator only pushes `factory/*` branches, **never** merges and never deploys.
+- The orchestrator only pushes `factory/*` branches, **never** merges itself and never deploys. Opt-in exception: with `auto_merge: low` in `factory.yaml`, the PR of a low-risk job is handed to GitHub auto-merge (squash), which merges once the required checks pass. The default is `never`.
 - Changes to protected paths (pipelines, infra, `appsettings*.json`, `factory/**`) make the gate fail.
 - Unreadable agent outcomes count as "not approved" (fail closed).
 

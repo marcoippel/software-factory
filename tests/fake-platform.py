@@ -8,6 +8,10 @@ afterwards to check what the orchestrator did (for example: are all PRs drafts?)
 
 `pr-feedback <pr-url>` answers with the list the test put in db["pr_feedback"][<pr-url>]
 (an empty list when there is none), so the test controls what "a human wrote on the PR".
+
+`pr-auto-merge <pr-url>` appends the URL to db["auto_merge"] and marks that PR as no longer
+a draft (like `gh pr ready`). When the test set db["auto_merge_fail"], it fails with exit 1
+instead, so the test can check that a failing adapter does not break the job.
 """
 import json, os, sys
 
@@ -50,6 +54,15 @@ elif cmd == "pr-create":
 elif cmd == "pr-feedback":
     # a[0] = PR URL. Already in the normalised shape the real adapter prints.
     print(json.dumps(db.get("pr_feedback", {}).get(a[0], [])))
+elif cmd == "pr-auto-merge":
+    # a[0] = PR URL. The test can make this fail, to play "repo does not allow auto-merge".
+    if db.get("auto_merge_fail"):
+        print("auto-merge is not allowed for this repository", file=sys.stderr)
+        sys.exit(1)
+    db.setdefault("auto_merge", []).append(a[0])
+    # The URL ends in the PR's position (1-based) in db["prs"]; see pr-create above.
+    db["prs"][int(a[0].rsplit("/", 1)[1]) - 1]["draft"] = False
+    save()
 elif cmd in ("pr-comment", "ensure-labels"):
     pass  # nothing to remember; the tests do not look at these
 else:

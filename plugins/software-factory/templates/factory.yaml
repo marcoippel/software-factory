@@ -15,6 +15,14 @@ rounds: 3                     # max build rounds per job before a human is calle
 gates:
   spec_signoff: always        # always | high_risk. Keep "always" for customer work.
 
+# never | low. never = a human always merges the pull request (the safe default).
+# low = for a job that intake rated low risk and that passed every gate, the factory marks the
+# draft PR ready and turns on GitHub auto-merge (squash). GitHub merges once the required checks
+# pass; a human can switch it off on the PR. The factory itself never merges.
+# Warning: on a repo WITHOUT required status checks, GitHub may merge such a PR at once.
+# The repo must also allow auto-merge (Settings > General > "Allow auto-merge").
+auto_merge: never
+
 # Labels. Only people with triage/write access can add them: that is your access control.
 # Those marked (you) are set by a person, those marked (factory) by the orchestrator.
 labels:

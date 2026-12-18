@@ -35,8 +35,12 @@ Subcommands, run from the repository root. See `github.py` for the reference imp
 - `pr-feedback <pr-url>` -> JSON `[{author,created_at,kind,body,path?}]`: everything people wrote on the PR.
   `kind` is `comment` (conversation), `review` (review body) or `review-comment` (inline, with the file `path`).
   `created_at` is an ISO 8601 time. Used when a human adds the `changes_requested` label to a `ready` job.
+- `pr-auto-merge <pr-url>`: mark the draft PR ready and turn on the platform's auto-merge (GitHub: squash,
+  merged once the required checks pass). Only called with `auto_merge: low` for a low-risk job. A non-zero
+  exit is harmless: the job still ends `ready` and the issue comment asks the human to merge by hand.
 
-The orchestrator itself only pushes `factory/*` branches and never merges.
+The orchestrator itself only pushes `factory/*` branches and never merges itself. With `auto_merge: low`
+in `factory/factory.yaml` it asks the platform to auto-merge the PR of a low-risk job (see `pr-auto-merge`).
 
 ## Notify adapter (`adapters/notify/<name>.*`)
 
