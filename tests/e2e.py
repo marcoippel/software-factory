@@ -5,13 +5,19 @@ Three issues: happy path, failing checks, and a change to a protected path.
 After they finish, the scorers (judge agents) must have graded each one, without changing its state.
 At the end the read-only dashboard (its own program, dashboard.py) is started on a free port
 and checked over HTTP.
+Notifications go to a fake notify adapter that logs every call and then fails on purpose.
+The test checks that "spec_ready" is sent exactly once per spec that waits for sign-off,
+never when sign-off is not needed, and that a failing or missing adapter breaks nothing.
 
 How the test works, in short:
   1. Build a throw-away git project in a temp folder, with a "bare" repo as its origin
      (a bare repo is a git server without a working folder; it plays the role of GitHub).
   2. Plug in the fake adapters, so no AI and no GitHub are needed.
-  3. Run the factory twice: first until it waits for spec approval, then after "approving".
+  3. Run the factory: first until it waits for spec approval, once more without approving
+     (nothing may happen, no notification may be sent twice), then after "approving".
   4. Check where every job ended up, and why.
+  5. Last, two extra issues (4 and 5) for the notification edge cases. They run after the
+     dashboard check, so they do not change the job and PR counts checked before.
 
 Run it with: python3 tests/e2e.py   (or `py tests/e2e.py` on Windows)
 """
@@ -52,6 +58,9 @@ def test(t):
     # The fake platform keeps issues, comments and PRs in this JSON file.
     db_path = t / "db.json"
     os.environ["FAKE_DB"] = str(db_path)
+    # The fake notify adapter appends one JSON line per notification to this file.
+    notify_log = t / "notify.jsonl"
+    os.environ["FAKE_NOTIFY_LOG"] = str(notify_log)
 
     # --- Step 1: a throw-away project with a fake "GitHub" (the bare origin) ---
     run("git", "init", "-q", "--bare", t / "origin.git")
@@ -62,14 +71,17 @@ def test(t):
     git("config", "user.name", "t")
 
     # --- Step 2: put the fake adapters where the orchestrator looks for project adapters ---
-    for d in ("platform", "harness"):
+    for d in ("platform", "harness", "notify"):
         (proj / "factory/adapters" / d).mkdir(parents=True)
     (proj / "factory/checklists").mkdir(parents=True)
     shutil.copy(HERE / "fake-platform.py", proj / "factory/adapters/platform/fake.py")
     shutil.copy(HERE / "fake-harness.py", proj / "factory/adapters/harness/fake.py")
+    shutil.copy(HERE / "fake-notify.py", proj / "factory/adapters/notify/fake.py")
     # Project config: use the fakes, allow only 2 build rounds (keeps the test fast), protect workflow files.
-    (proj / "factory/factory.yaml").write_text(
-        'platform: fake\nharness: fake\nrounds: 2\nprotected_paths:\n  - ".github/workflows/*"\n')
+    # `extra` lets the notification checks at the end write a changed config with the same base.
+    config = lambda extra="notify: fake\n": (
+        'platform: fake\nharness: fake\nrounds: 2\n' + extra + 'protected_paths:\n  - ".github/workflows/*"\n')
+    (proj / "factory/factory.yaml").write_text(config())
     # The project's checks: fail when a file called BROKEN exists (the fake builder creates it for "BREAK" issues).
     (proj / "factory/checks.py").write_text(
         "import os, sys\nsys.exit(1 if os.path.exists('BROKEN') else 0)\n")
@@ -115,6 +127,27 @@ def test(t):
         """Run the orchestrator inside the test project, like a user typing `factory run`."""
         return run(sys.executable, FACTORY, *a, cwd=proj, check=False)
 
+    def sent(event):
+        """How often `event` was sent, per job id prefix ("001", ...), read from the fake notify log.
+
+        Returns a dict like {"001": 1}. A job that never got the event is not in it.
+        No log file yet means nothing was sent at all.
+        """
+        counts = {}
+        if notify_log.exists():
+            for line in notify_log.read_text(encoding="utf-8").splitlines():
+                rec = json.loads(line)
+                if rec["event"] == event:
+                    counts[rec["job_id"][:3]] = counts.get(rec["job_id"][:3], 0) + 1
+        return counts
+
+    def expect_spec_ready_once(why):
+        """Fail unless jobs 001-003 each got exactly one spec_ready. `why` names the moment we check."""
+        got = sent("spec_ready")
+        if got != {"001": 1, "002": 1, "003": 1}:
+            sys.exit(f"FAIL spec_ready {why}: want one per job, got {got}")
+        print(f"ok   spec_ready sent exactly once per job {why}")
+
     # --- Run 1: with the default setting (spec_signoff: always) every job must wait for a human ---
     print("== run 1: should stop at spec_review")
     r = factory("run")
@@ -124,6 +157,22 @@ def test(t):
         except (IndexError, SystemExit):
             print(r.stdout, r.stderr)  # show what the orchestrator said, to help debugging
             raise
+    # Every waiting spec is announced once. The detail must name the risk, the issue and the label.
+    # (The fake adapter exits 1 every time, and the jobs still got here: a failing adapter is harmless.)
+    expect_spec_ready_once("after run 1")
+    for line in notify_log.read_text(encoding="utf-8").splitlines():
+        rec = json.loads(line)
+        d = rec["detail"]
+        if "risk=low" not in d or f"#{rec['issue']}" not in d or "factory:approved" not in d:
+            sys.exit(f"FAIL spec_ready detail: {rec}")
+    print("ok   spec_ready detail names the risk, the issue and the approve label")
+
+    # --- Run 1b: nobody approved yet. The jobs keep waiting, and no notification is sent again. ---
+    print("== run 1b: still waiting, no duplicate spec_ready")
+    factory("run")
+    for n in ("001", "002", "003"):
+        expect(n, "spec_review")
+    expect_spec_ready_once("after a second run without approval")
 
     # --- Run 2: play the human. Add the "approved" label everywhere and let the factory continue. ---
     print("== approve + run 2")
@@ -135,6 +184,7 @@ def test(t):
     expect("001", "ready")          # happy path: draft PR is ready
     expect("002", "needs_human")    # checks kept failing until the rounds ran out
     expect("003", "needs_human")    # protected path touched, in every round
+    expect_spec_ready_once("after approval")    # approving must not announce the spec again
 
     # Ending in needs_human is not enough: it must be for the RIGHT reason (the note of the last move).
     print("== escalations happen for the right reason")
@@ -196,7 +246,74 @@ def test(t):
     print("ok   PRs are drafts:", len(db["prs"]))
 
     test_dashboard(proj)
+
+    # --- Notification edge cases. They come last because they add issues 4 and 5. ---
+    # The dashboard test left a broken job.json behind on purpose. `factory run` reads all
+    # jobs and would trip over it, so we remove it first.
+    shutil.rmtree(proj / "factory/jobs/099-broken")
+
+    def set_config(extra):
+        """Write factory.yaml with `extra` lines, and commit + push it, like a real project change."""
+        (proj / "factory/factory.yaml").write_text(config(extra))
+        git("commit", "-qam", "config")
+        git("push", "-q", "origin", "main")
+
+    def add_issue(n, title):
+        """Add an open issue with the trigger label to the fake platform."""
+        db = json.loads(db_path.read_text())
+        db["issues"][str(n)] = issue(n, title)
+        db_path.write_text(json.dumps(db))
+
+    # No sign-off needed: only high-risk jobs need it, and the fake intake always says "low".
+    print("== no sign-off needed: no spec_ready")
+    set_config("notify: fake\ngates:\n  spec_signoff: high_risk\n")
+    add_issue(4, "Add multiply")
+    factory("run")
+    expect("004", "ready")    # went past spec_review without a human
+    if "004" in sent("spec_ready"):
+        sys.exit("FAIL: spec_ready was sent although no sign-off was needed")
+    print("ok   no spec_ready when sign-off is not required")
+
+    # A notify adapter that does not exist must be skipped, not park the job as failed.
+    print("== missing notify adapter")
+    set_config("notify: no-such-adapter\ngates:\n  spec_signoff: always\n")
+    add_issue(5, "Add divide")
+    factory("run")
+    expect("005", "spec_review")    # not "failed"
+    if "005" in sent("spec_ready"):
+        sys.exit("FAIL: the missing adapter cannot have logged anything")
+    print("ok   a missing notify adapter breaks nothing")
+
+    test_telegram_format()
     print("ALL OK")
+
+
+def test_telegram_format():
+    """Check how the Telegram adapter formats messages, without sending anything.
+
+    We load telegram.py as a module. Its main() only runs when it is started as a
+    script, so loading it does not send a message or exit.
+    Checks: spec_ready has its own emoji and headline; `ready` looks as before;
+    an unknown event falls back to the info emoji with the event name as headline.
+    """
+    print("== telegram message format")
+    import importlib.util
+    path = HERE.parent / "plugins/software-factory/adapters/notify/telegram.py"
+    spec = importlib.util.spec_from_file_location("telegram_under_test", path)
+    tg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tg)
+    msg = lambda event: tg.build_message(event, "012-x", "12", "T", "-", "d").splitlines()[0]
+    for event, want in (("spec_ready", "📝 <b>Spec waiting for approval</b>"),
+                        ("ready", "✅ <b>PR ready for review</b>"),
+                        ("needs_human", "⚠️ <b>Needs human help</b>"),
+                        ("failed", "❌ <b>Job failed</b>"),
+                        ("something_new", "ℹ️ <b>something_new</b>")):
+        if msg(event) != want:
+            sys.exit(f"FAIL telegram {event}: {msg(event)!r}, want {want!r}")
+    full = tg.build_message("ready", "012-x", "12", "T", "https://pr", "d")
+    if full != '✅ <b>PR ready for review</b>\nIssue #12 · T\nd\nPR: <a href="https://pr">https://pr</a>\nJob: <code>012-x</code>':
+        sys.exit(f"FAIL telegram ready message changed: {full!r}")
+    print("ok   telegram formats spec_ready, the old events and unknown events")
 
 
 def test_dashboard(proj):

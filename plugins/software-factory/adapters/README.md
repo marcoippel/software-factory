@@ -45,14 +45,17 @@ notify <event> <job_id> <issue_number> <title> <pr_url_or_dash> <detail>
 
 | Argument | Example |
 |---|---|
-| event | `ready`, `needs_human`, `failed` |
+| event | `ready`, `spec_ready`, `needs_human`, `failed` |
 | job_id | `042-add-dark-mode-support` |
 | issue_number | `42` |
 | title | `Add dark mode support` |
 | pr_url_or_dash | `https://github.com/…/pull/7` or `-` |
 | detail | `code=PASS, security=PASS` or error snippet |
 
+`spec_ready` is sent once, when a spec waits for human sign-off (state `spec_review`). It is not sent again while the job keeps waiting, and not at all when sign-off is not required. Its detail is like `risk=low · issue #12 · add label factory:approved to start the build`.
+
 Exit code is ignored — a failed notification must never kill a job.
+A missing adapter, one that cannot start, or one that takes longer than 30 seconds is skipped with a warning.
 
 **Built-in adapters**
 
