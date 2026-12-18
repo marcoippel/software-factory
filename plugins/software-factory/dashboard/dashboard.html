@@ -188,10 +188,12 @@ const MD_HEADING = /^(#{1,6})\s+(.*)$/;
 const MD_BULLET = /^\s*[-*+]\s+(.*)$/;
 // A numbered item: digits, "." or ")", at least one space, then the item text.
 const MD_NUMBERED = /^\s*(\d+)[.)]\s+(.*)$/;
-// A link at the current position: [label](url). The url may not hold spaces or ")".
-// The "y" (sticky) flag makes the regex match only exactly at lastIndex, so we do not
-// have to copy the rest of the line for every "[" we meet.
-const MD_LINK = /\[([^\]\n]*)\]\(([^)\s]*)\)/y;
+// A link at the current position: [label](url). The url may not hold spaces, "(" or ")".
+// The label may not hold "[" or "]". Both rules make every try stop at the next "[" or
+// "(" at the latest. Without them, a line like "[a](" x 20000 would be read again and
+// again for every "[" (seconds of work for one line). The "y" (sticky) flag makes the regex match only
+// exactly at lastIndex, so we do not have to copy the rest of the line for every "[".
+const MD_LINK = /\[([^[\]\n]*)\]\(([^()\s]*)\)/y;
 
 /** True for a letter or digit. Used so that "_" inside snake_case_names is not italic. */
 const isWordChar = c => c !== undefined && /[A-Za-z0-9]/.test(c);
