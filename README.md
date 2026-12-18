@@ -30,6 +30,7 @@ flowchart TD
     R -->|all approved| H[Orchestrator pushes branch<br/>and opens draft PR]
     H --> G2{{"Human gate<br/>review and merge"}}
     G2 --> Z([Merged by you])
+    G2 -->|PR comments + <code>factory:changes-requested</code>| E
 
     classDef human fill:#fde68a,stroke:#b45309,color:#000
     classDef agent fill:#dbeafe,stroke:#1d4ed8,color:#000
@@ -60,6 +61,7 @@ Then, in the project: fill in `factory/checks.py` (build, test, format), have `C
 3. The factory posts the spec as a comment. Happy with it? Give the issue the label `factory:approved`.
 4. The factory builds, runs `checks.py`, lets the reviewers look and opens a **draft PR**. You review and merge.
 5. If a question comes up (`factory:needs-info`), answer it and add `factory:answered`.
+6. Want changes on a ready draft PR? Write them on the PR (comments or a review) and add the label `factory:changes-requested` to the issue. The factory builds again with your comments (gate, reviews and grades included) and pushes to the same PR. Without new PR comments it does nothing and tells you so.
 
 `python3 <plugin>/bin/factory status` shows all jobs. `python3 <plugin>/dashboard/dashboard.py` shows them on a live web board (see below).
 

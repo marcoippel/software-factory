@@ -17,8 +17,13 @@ How the test works, in short:
   3. Run the factory: first until it waits for spec approval, once more without approving
      (nothing may happen, no notification may be sent twice), then after "approving".
   4. Check where every job ended up, and why.
-  5. Last, two extra issues (4 and 5) for the notification edge cases. They run after the
+  5. Then two extra issues (4 and 5) for the notification edge cases. They run after the
      dashboard check, so they do not change the job and PR counts checked before.
+  6. Last, the human feedback loop (issue #15): job 001 is sent back from `ready` with a
+     PR comment and the label factory:changes-requested; the label is ignored on a
+     needs_human job; a label without new comments changes nothing. Then small direct
+     checks of move() (the only way out of a finished state), the round budget and the
+     webhook's trigger labels.
 
 Run it with: python3 tests/e2e.py   (or `py tests/e2e.py` on Windows)
 """
@@ -286,8 +291,185 @@ def test(t):
         sys.exit("FAIL: the missing adapter cannot have logged anything")
     print("ok   a missing notify adapter breaks nothing")
 
+    test_human_feedback(proj, db_path, factory, job, expect)
+    test_move_edges()
+    test_rounds_left()
+    test_webhook_labels()
     test_telegram_format()
     print("ALL OK")
+
+
+def load_orchestrator():
+    """Load bin/factory as a module, so a test can call its functions directly.
+
+    Loading only defines things: main() runs only when the file is started as a script.
+    bin/factory has no .py suffix, so we need SourceFileLoader to load it by path.
+    """
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("factory_under_test", str(FACTORY))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def test_human_feedback(proj, db_path, factory, job, expect):
+    """A human sends the ready job 001 back to build with PR feedback (issue #15).
+
+    Done after the notification cases, so the job and PR counts checked earlier stay valid.
+    Checks, in order:
+      1. The full loop: label + new PR comment -> ready -> build -> ... -> ready again.
+         The builder prompt has the new comment and the untrusted-data warning, and not
+         the old comment or the factory's own PR summary. The label is removed, the same PR
+         is used, the round budget is reset and the scores are new.
+      2. The label on a needs_human job (002) changes nothing.
+      3. The label again on 001, without new comments: it stays ready, gets a comment,
+         and the label is removed.
+    """
+    import datetime as dt
+    import time
+    print("== human feedback: a ready job goes back to build")
+    LABEL = "factory:changes-requested"
+    j1 = job("001")
+    ready_at = dt.datetime.fromisoformat([h["at"] for h in j1["history"] if h["to"] == "ready"][-1])
+    # Times relative to the moment 001 became ready. GitHub-style "Z" times, to test that parsing.
+    at = lambda minutes: (ready_at + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db = json.loads(db_path.read_text())
+    db["pr_feedback"] = {j1["pr"]: [
+        {"author": "h", "created_at": at(-5), "kind": "comment", "body": "OLD COMMENT before ready"},
+        {"author": "h", "created_at": at(1), "kind": "comment", "body": "Factory result: all gates passed"},
+        {"author": "h", "created_at": at(1), "kind": "review", "body": "   "},   # empty approval: skipped
+        {"author": "h", "created_at": at(1), "kind": "comment", "body": "PLEASE MOVE the web server out"},
+        # Tildes in the text must not close the fence around the feedback.
+        {"author": "h", "created_at": at(2), "kind": "review-comment", "path": "calc.py",
+         "body": "INLINE NOTE ~~~~~~ here"},
+    ]}
+    db["issues"]["1"]["labels"].append(LABEL)
+    db_path.write_text(json.dumps(db))
+    prs_before = len(db["prs"])
+    scores_before = {r["scorer"]: r["at"] for r in j1["scores"]}
+    time.sleep(1.1)   # score times have whole seconds: make sure the new ones are later
+    r = factory("run")
+    expect("001", "ready")
+    j1b = job("001")
+    if not any(h["from"] == "ready" and h["to"] == "build" and h["note"] == "changes requested by a human"
+               for h in j1b["history"]):
+        sys.exit(f"FAIL: no ready -> build entry in the history:\n{r.stdout}{r.stderr}")
+    if j1b["history"][-1]["to"] != "ready":
+        sys.exit(f"FAIL: 001 did not end with a move to ready: {j1b['history'][-1]}")
+    print("ok   001 went ready -> build through move() and ended in ready again")
+    jd = proj / "factory/jobs" / j1b["id"]
+    prompt = (jd / f"prompts/builder-round{j1b['round']}.md").read_text(encoding="utf-8")
+    for want in ("PLEASE MOVE the web server out", "INLINE NOTE ~~~~~~ here", "calc.py", "UNTRUSTED DATA",
+                 "## Human feedback on the pull request", "~~~~~~~text", "human-feedback-1.md"):
+        if want not in prompt:
+            sys.exit(f"FAIL: builder prompt misses {want!r}")
+    for unwanted in ("OLD COMMENT", "Factory result: all gates passed"):
+        if unwanted in prompt.split("## Human feedback on the pull request", 1)[1]:
+            sys.exit(f"FAIL: builder prompt has filtered feedback {unwanted!r}")
+    print("ok   the builder prompt has the new feedback, fenced and marked untrusted, and nothing old")
+    db = json.loads(db_path.read_text())
+    labels = db["issues"]["1"]["labels"]
+    if LABEL in labels or "factory:ready-for-review" not in labels:
+        sys.exit(f"FAIL: labels after the loop: {labels}")
+    if len(db["prs"]) != prs_before:
+        sys.exit(f"FAIL: a new PR was opened ({prs_before} -> {len(db['prs'])})")
+    print("ok   label removed, ready label back, same PR")
+    # Budget: the human round starts counting at the round the job had (1), so with
+    # rounds: 2 it could still have one more retry. The round number itself keeps counting.
+    if j1b.get("round_base") != j1["round"] or j1b["round"] != j1["round"] + 1:
+        sys.exit(f"FAIL: round {j1b['round']} / round_base {j1b.get('round_base')} (was round {j1['round']})")
+    print("ok   round number keeps counting, round budget starts again")
+    new_scores = {r["scorer"]: r["at"] for r in j1b["scores"]}
+    if not new_scores or any(new_scores[k] <= scores_before.get(k, "") for k in new_scores):
+        sys.exit(f"FAIL: scores were not re-run: {scores_before} -> {new_scores}")
+    print("ok   the scorers graded the job again")
+
+    # The label on a job that is not ready (002 is needs_human) is ignored completely.
+    print("== human feedback: ignored on needs_human, nothing new on ready")
+    j2 = job("002")
+    db = json.loads(db_path.read_text())
+    db["issues"]["2"]["labels"].append(LABEL)
+    db_path.write_text(json.dumps(db))
+    factory("run")
+    if job("002") != j2:
+        sys.exit("FAIL: the label changed a needs_human job")
+    if LABEL not in json.loads(db_path.read_text())["issues"]["2"]["labels"]:
+        sys.exit("FAIL: the label was removed from a needs_human job")
+    print("ok   the label on a needs_human job changes nothing")
+
+    # The label again on 001, but all PR comments are older than its new `ready`.
+    before = job("001")
+    db = json.loads(db_path.read_text())
+    n_comments = len(db["comments"])
+    # The fake comments above were dated a minute after the FIRST ready, which may still be
+    # later than the new ready (the test runs fast). Date them all at that first ready time,
+    # so every comment is older than the new ready and must be ignored.
+    for c in db["pr_feedback"][before["pr"]]:
+        c["created_at"] = at(0)
+    db["issues"]["1"]["labels"].append(LABEL)
+    db_path.write_text(json.dumps(db))
+    factory("run")
+    after = job("001")
+    db = json.loads(db_path.read_text())
+    if after["state"] != "ready" or after["history"] != before["history"]:
+        sys.exit(f"FAIL: 001 moved without new feedback: {after['history'][-1]}")
+    if LABEL in db["issues"]["1"]["labels"]:
+        sys.exit("FAIL: the label stayed on 001 although there was no new feedback")
+    if not any("No new feedback" in c["text"] for c in db["comments"][n_comments:]):
+        sys.exit("FAIL: no comment that explains why nothing happened")
+    print("ok   no new feedback: 001 stays ready, gets a comment and loses the label")
+
+
+def test_move_edges():
+    """move() may leave a terminal state only by ready -> build (issue #15). Everything else must raise."""
+    print("== move(): the only way out of a terminal state is ready -> build")
+    orch = load_orchestrator()
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    try:
+        # move() only uses ctx.jobs (to save job.json), so a tiny stand-in is enough.
+        ctx = type("Ctx", (), {"jobs": tmp})()
+        (tmp / "x").mkdir()
+        allowed = []
+        for frm in sorted(orch.TERMINAL):
+            for to in orch.TRANSITIONS:
+                jb = {"id": "x", "state": frm, "history": []}
+                try:
+                    orch.move(ctx, jb, to, "test")
+                    allowed.append((frm, to))
+                except RuntimeError:
+                    if jb["state"] != frm or jb["history"]:
+                        sys.exit(f"FAIL: a refused move {frm} -> {to} still changed the job")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if allowed != [("ready", "build")]:
+        sys.exit(f"FAIL: allowed edges out of terminal states: {allowed}")
+    print("ok   only ready -> build is allowed; every other edge out of ready/needs_human/rejected/failed raises")
+
+
+def test_rounds_left():
+    """The round budget counts from round_base, so a human loop gets a fresh budget (issue #15)."""
+    print("== round budget after a human reopen")
+    orch = load_orchestrator()
+    ctx = type("Ctx", (), {"cfg": {"rounds": 2}})()
+    for jb, want in (({"round": 1}, True), ({"round": 2}, False),                  # old jobs: as before
+                     ({"round": 2, "round_base": 2}, True), ({"round": 3, "round_base": 2}, True),
+                     ({"round": 4, "round_base": 2}, False)):
+        if orch.rounds_left(ctx, jb) != want:
+            sys.exit(f"FAIL: rounds_left({jb}) should be {want}")
+    print("ok   a reopened job at the old round limit still gets new rounds")
+
+
+def test_webhook_labels():
+    """The webhook receiver must start a run for the new label too (issue #15)."""
+    print("== webhook trigger labels")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("webhook_under_test", HERE.parent / "webhook_receiver.py")
+    wh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wh)   # only defines things; the server starts only as a script
+    want = {"factory", "factory:approved", "factory:answered", "factory:changes-requested"}
+    if not want <= wh.TRIGGER_LABELS:
+        sys.exit(f"FAIL: TRIGGER_LABELS = {wh.TRIGGER_LABELS}")
+    print("ok   factory:changes-requested starts a run")
 
 
 def test_telegram_format():
