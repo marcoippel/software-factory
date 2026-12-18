@@ -28,6 +28,12 @@ The happy path, as job states:
 Failing checks or reviewer feedback send the job back to build (at most
 `rounds` times), after that it goes to needs_human.
 
+A human can send a `ready` job back to build: they comment on the pull request
+and add the label `factory:changes-requested` to the issue. The next run moves
+the job ready -> build (the only way out of a finished state, see REOPEN) and
+gives the builder those PR comments. The job then runs gate, review and scoring
+again, with a fresh round budget.
+
 Scoring is not a state. When a job ends in `ready` or `needs_human`, the scorers
 look at it afterwards and write a grade. A grade never changes the job's state.
 """
@@ -68,13 +74,19 @@ TRANSITIONS = {
     "build": {"gate"},
     "gate": {"review", "build", "needs_human"},     # checks pass / retry / out of rounds
     "review": {"ready", "build", "needs_human"},    # all pass / changes requested / out of rounds
-    "ready": set(),
+    "ready": {"build"},                             # only a human can reopen a ready job (see REOPEN)
     "needs_human": set(),
     "rejected": set(),
     "failed": set(),
 }
-# States a job never leaves again.
+# States where the factory stops working on a job by itself. drive() stops here,
+# and move() refuses to leave them, with the one exception in REOPEN below.
 TERMINAL = {"ready", "needs_human", "rejected", "failed"}
+# The only edges that may leave a terminal state. There is exactly one: a human
+# asked for changes on a ready PR (label `changes_requested`), so the job goes back
+# to build. It is a separate, explicit set so that this exception stays small and
+# easy to see. Everything else out of a terminal state (also `-> failed`) raises.
+REOPEN = {("ready", "build")}
 # Finished jobs that did real work. Only these are worth grading: a rejected job
 # never got built and a failed job crashed, so there is nothing to judge.
 SCORABLE = {"ready", "needs_human"}
@@ -95,6 +107,7 @@ DEFAULTS = {
         "needs_info": "factory:needs-info",      # factory: "I have a question"
         "needs_human": "factory:needs-human",    # factory: "I am stuck"
         "ready": "factory:ready-for-review",     # factory: "draft PR is ready"
+        "changes_requested": "factory:changes-requested",  # (you) PR feedback written, build again
     },
     "gates": {"spec_signoff": "always"},  # always | high_risk
     "protected_paths": [],       # globs the agent may never change (the gate fails if it does)
@@ -254,11 +267,21 @@ def all_jobs(ctx: Ctx):
 
 
 def move(ctx: Ctx, job, to: str, note: str = ""):
-    """The only way to change a job's state. Enforces TRANSITIONS and keeps a history."""
+    """The only way to change a job's state. Enforces TRANSITIONS and keeps a history.
+
+    In: the job dict, the target state and a short note for the history.
+    Raises RuntimeError (and changes nothing) when the edge is not allowed:
+      - `to` is not listed in TRANSITIONS for the current state ("failed" is
+        allowed from any live state, so it is not listed), or
+      - the job is in a terminal state and the edge is not in REOPEN.
+        So `ready -> build` is the only way out of a finished state.
+    """
     frm = job["state"]
     if to != "failed" and to not in TRANSITIONS[frm]:
         raise RuntimeError(f"illegal transition {frm} -> {to}")
-    if frm in TERMINAL:
+    # Order matters: the TRANSITIONS check above comes first. This check then also
+    # catches `ready -> failed`, which passes the first check ("failed" is always listed).
+    if frm in TERMINAL and (frm, to) not in REOPEN:
         raise RuntimeError(f"job is already {frm}")
     job["state"] = to
     job["history"].append({"at": now(), "from": frm, "to": to, "note": note})
