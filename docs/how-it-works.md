@@ -36,6 +36,7 @@ flowchart TD
     F -->|out of rounds| N([Labelled factory:needs-human])
     R -->|out of rounds| N
     H --> G2{{You review and merge}}
+    H -.->|you comment on the PR<br/>and add factory:changes-requested| E
     H --> S[Judge agents give a grade<br/>posted on the issue]
     N --> S
 
@@ -51,6 +52,7 @@ Things to know:
 
 - **Two human gates.** You approve the plan before anything is built. You review and merge at the end. The factory never merges and never deploys.
 - **A limited number of rounds.** Each time the gate or a reviewer says no, the builder tries again. After `rounds` attempts (3 by default) the factory stops and calls you.
+- **You can send a finished job back.** Is the draft PR `ready`, but do you want changes? Write them on the pull request (a comment, a review or a comment on a line). Then add the label `factory:changes-requested` to the **issue**. The next run gives the builder every PR comment made since the job became ready, and the job goes through the gate, the reviewers and the judges again, with a fresh set of `rounds`. The same PR gets the new commits. The label is removed once the factory picked it up. No new comments? Then nothing is built and the factory says so on the issue. The label only works on a `ready` job; on any other job it is ignored.
 - **The grade does not decide anything.** The judges look at a finished job (`ready` or `needs_human`) and only give a score.
 
 ## 2. The boss and an agent
@@ -174,7 +176,7 @@ flowchart LR
     class WR,KJ,EP,PY script
 ```
 
-- The **webhook receiver** runs all the time. It only reacts to the labels `factory`, `factory:approved` and `factory:answered`.
+- The **webhook receiver** runs all the time. It only reacts to the labels `factory`, `factory:approved`, `factory:answered` and `factory:changes-requested`.
 - Each event starts a **new pod**. The state of the job stays on a persistent volume, so a job can stop (waiting for your approval) and a later pod continues it.
 - The **lock** in the entrypoint stops two pods from resetting the same checkout at the same time.
 - A **CronJob** can run `factory run` for all labelled issues. Its manifest is not in this repository.
