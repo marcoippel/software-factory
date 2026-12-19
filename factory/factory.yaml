@@ -25,6 +25,8 @@ labels:
   trigger: factory                      # (you) "please process this issue"
   approved: "factory:approved"          # (you) "the spec is OK, go and build"
   answered: "factory:answered"          # (you) "I answered the factory's question"
+  revise: "factory:revise"              # (you) "I commented on the spec, rewrite it" (while it waits for approval)
+  changes_requested: "factory:changes-requested"  # (you) "I left feedback on the ready PR, build again"
   spec_review: "factory:spec-review"    # (factory) waiting for your approval of the spec
   needs_info: "factory:needs-info"      # (factory) it has a question for you
   needs_human: "factory:needs-human"    # (factory) it is stuck and needs a person
