@@ -27,6 +27,7 @@ flowchart TD
     B -->|accepted| C[Spec-writer agent<br/>writes the plan]
     C --> D[Plan posted as a comment<br/>on the issue]
     D --> G1{{You approve the plan<br/>label factory:approved}}
+    G1 -.->|you comment on the issue<br/>and add factory:revise| C
     G1 --> E[Builder agent<br/>writes the code]
     E --> F[Gate - a script<br/>build, test, protected paths]
     F -.->|fails, rounds left| E
@@ -51,6 +52,7 @@ flowchart TD
 Things to know:
 
 - **Two human gates.** You approve the plan before anything is built. You review and merge at the end. The factory never merges and never deploys. (Opt-in: with `auto_merge: low`, GitHub auto-merges the PR of a low-risk job once the required checks pass.)
+- **You can have the plan rewritten.** Not happy with the spec yet? Write on the issue what must change, then add the label `factory:revise`. The next run gives the spec-writer the previous spec and every issue comment made since that spec was posted. The new version is posted as a new comment, and you can approve it or ask again; there is no limit. The label is removed once the factory picked it up. No new comments? Then nothing is rewritten and the factory says so. If `factory:revise` and `factory:approved` are both on the issue, the revision wins and the approval is removed: you approved the old spec, not the new one. `factory status` shows how many revisions a job had (`spec=`).
 - **A limited number of rounds.** Each time the gate or a reviewer says no, the builder tries again. After `rounds` attempts (3 by default) the factory stops and calls you.
 - **You can send a finished job back.** Is the draft PR `ready`, but do you want changes? Write them on the pull request (a comment, a review or a comment on a line). Then add the label `factory:changes-requested` to the **issue**. The next run gives the builder every PR comment made since the job became ready, and the job goes through the gate, the reviewers and the judges again, with a fresh set of `rounds`. The same PR gets the new commits. The label is removed once the factory picked it up. No new comments? Then nothing is built and the factory says so on the issue. The label only works on a `ready` job; on any other job it is ignored.
 - **The grade does not decide anything.** The judges look at a finished job (`ready` or `needs_human`) and only give a score.
@@ -176,7 +178,7 @@ flowchart LR
     class WR,KJ,EP,PY script
 ```
 
-- The **webhook receiver** runs all the time. It only reacts to the labels `factory`, `factory:approved`, `factory:answered` and `factory:changes-requested`.
+- The **webhook receiver** runs all the time. It only reacts to the labels `factory`, `factory:approved`, `factory:answered`, `factory:revise` and `factory:changes-requested`.
 - Each event starts a **new pod**. The state of the job stays on a persistent volume, so a job can stop (waiting for your approval) and a later pod continues it.
 - The **lock** in the entrypoint stops two pods from resetting the same checkout at the same time.
 - A **CronJob** can run `factory run` for all labelled issues. Its manifest is not in this repository.
