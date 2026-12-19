@@ -5,10 +5,12 @@ What does this do?
   GitHub sends a POST request to this service whenever something happens in a
   repo that has the webhook configured. This service checks whether the event
   is an issue being labelled "factory", "factory:approved",
-  "factory:answered" or "factory:changes-requested", and if so, dispatches a
-  factory run for that specific issue number. "approved" and "answered" are the
-  human replies that let a paused run go on. "changes-requested" sends a
-  finished (ready) job back to build with the human's PR comments.
+  "factory:answered", "factory:revise" or "factory:changes-requested", and if
+  so, dispatches a factory run for that specific issue number. "approved" and
+  "answered" are the human replies that let a paused run go on. "revise" asks
+  the factory to rewrite a waiting spec using the human's issue comments.
+  "changes-requested" sends a finished (ready) job back to build with the
+  human's PR comments.
 
 How the factory is started (JOB_COMMAND):
   The receiver does not know or care whether it runs inside Kubernetes, on a
@@ -107,11 +109,17 @@ FACTORY_ANSWERED_LABEL = os.environ.get("FACTORY_ANSWERED_LABEL", "factory:answe
 FACTORY_CHANGES_REQUESTED_LABEL = os.environ.get(
     "FACTORY_CHANGES_REQUESTED_LABEL", "factory:changes-requested")
 
+# A fourth human label: "I commented on the spec, please rewrite it".
+# It matches labels.revise in bin/factory. Like the others it only starts a
+# normal `factory run <issue>`; the orchestrator ignores it unless the job
+# waits in spec_review.
+FACTORY_REVISE_LABEL = os.environ.get("FACTORY_REVISE_LABEL", "factory:revise")
+
 # Every label that starts a run. The labels the factory sets itself (such as
 # factory:spec-review) are NOT in this set on purpose: reacting to them would
 # make the factory wake itself up in a loop.
 TRIGGER_LABELS = {FACTORY_LABEL, FACTORY_APPROVED_LABEL, FACTORY_ANSWERED_LABEL,
-                  FACTORY_CHANGES_REQUESTED_LABEL}
+                  FACTORY_REVISE_LABEL, FACTORY_CHANGES_REQUESTED_LABEL}
 
 # K8S_NAMESPACE: the namespace where factory Jobs are created (k8s-api mode only).
 K8S_NAMESPACE = os.environ.get("K8S_NAMESPACE", "software-factory")
@@ -433,7 +441,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
       2. Verify the HMAC-SHA256 signature — reject with 401 if invalid.
       3. Check event type — only process "issues" events.
       4. Check action and label — only act on "labeled" + one of TRIGGER_LABELS
-         (factory, factory:approved, factory:answered, factory:changes-requested).
+         (factory, factory:approved, factory:answered, factory:revise,
+         factory:changes-requested).
       5. Dispatch the factory job via dispatch_job().
     """
 
