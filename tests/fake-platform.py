@@ -9,6 +9,11 @@ afterwards to check what the orchestrator did (for example: are all PRs drafts?)
 `pr-feedback <pr-url>` answers with the list the test put in db["pr_feedback"][<pr-url>]
 (an empty list when there is none), so the test controls what "a human wrote on the PR".
 
+`issue-comments <n>` answers with the list the test put in db["issue_comments"][<n>]
+(an empty list when there is none), so the test controls what "a human wrote on the issue".
+The factory's own comments (db["comments"]) are not in that list: the test adds what it needs.
+When the test set db["issue_comments_fail"], it fails with exit 1 instead, to play "GitHub is down".
+
 `pr-auto-merge <pr-url>` appends the URL to db["auto_merge"] and marks that PR as no longer
 a draft (like `gh pr ready`). When the test set db["auto_merge_fail"], it fails with exit 1
 instead, so the test can check that a failing adapter does not break the job.
@@ -54,6 +59,12 @@ elif cmd == "pr-create":
 elif cmd == "pr-feedback":
     # a[0] = PR URL. Already in the normalised shape the real adapter prints.
     print(json.dumps(db.get("pr_feedback", {}).get(a[0], [])))
+elif cmd == "issue-comments":
+    # a[0] = issue number. Already in the normalised shape the real adapter prints.
+    if db.get("issue_comments_fail"):
+        print("could not read the issue comments", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(db.get("issue_comments", {}).get(a[0], [])))
 elif cmd == "pr-auto-merge":
     # a[0] = PR URL. The test can make this fail, to play "repo does not allow auto-merge".
     if db.get("auto_merge_fail"):

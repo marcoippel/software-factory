@@ -16,6 +16,8 @@ new → intake → spec → spec_review → build → gate → review → ready
                                  after the last round → needs_human
 ```
 
+`spec_review → spec` is the spec revision loop: a human comments on the issue and adds `factory:revise`, and the spec-writer rewrites the spec from the previous version and those comments. There is no limit on the number of revisions (`spec_round` counts them); a human starts each one. When `revise` and `approved` are both set, `revise` wins and the approval is removed (fail closed).
+
 `failed` is reachable from every live state. `ready`, `needs_human`, `rejected` and `failed` are final states.
 
 ## What has been tested

@@ -30,6 +30,9 @@ How the test works, in short:
      platform refuses, the job still ends ready and the human is told (issue 7).
      A small table test checks the rule itself, also for medium and high risk
      (the fake intake always says "low", so only the table can reach those).
+  8. Then the spec revision loop (issue #32) on a new issue 8: two revision rounds with
+     issue comments and the label factory:revise, revise + approved together (revise wins),
+     revise without new comments, a failing comment read, and at last approve -> ready.
 
 Run it with: python3 tests/e2e.py   (or `py tests/e2e.py` on Windows)
 """
@@ -341,6 +344,8 @@ def test(t):
         sys.exit("FAIL: the issue comment does not ask the human to merge by hand")
     print("ok   a refused auto-merge leaves the job ready and asks the human to merge")
 
+    test_spec_revision(proj, db_path, factory, job, expect, set_config, add_issue, sent)
+
     test_auto_merge_rule()
     test_move_edges()
     test_rounds_left()
@@ -470,6 +475,145 @@ def test_human_feedback(proj, db_path, factory, job, expect):
     print("ok   no new feedback: 001 stays ready, gets a comment and loses the label")
 
 
+def test_spec_revision(proj, db_path, factory, job, expect, set_config, add_issue, sent):
+    """A human has the spec of a new issue 8 rewritten, twice, before approving it (issue #32).
+
+    Runs last among the full runs, on its own issue, so the counts checked earlier stay valid.
+    Checks, in order:
+      1. Round 1: one new issue comment + factory:revise -> the job goes spec_review -> spec
+         -> spec_review. spec_round is 1, a second spec comment is posted (marked as a
+         revision, with the revise label in its footer), factory:revise is gone and
+         factory:spec-review stays. The previous spec, the feedback file (fenced, untrusted)
+         and the archived first prompt exist, and the new prompt names both files.
+         The revised spec is announced again (spec_ready).
+      2. Round 2 with revise AND approved: revise wins, approved is removed, no build starts.
+         Only the comment made after the last spec post is used; older comments and the
+         factory's own "no new comments" note are not.
+      3. revise without new comments: no agent run, a note on the issue, label removed.
+      4. The comments cannot be read: nothing changes and the label stays.
+      5. approved: the job builds and ends ready. `factory status` shows spec=2.
+    """
+    import datetime as dt
+    print("== spec revision: comments + factory:revise rewrite the spec")
+    REVISE = "factory:revise"
+    set_config("notify: fake\ngates:\n  spec_signoff: always\n")
+    add_issue(8, "Add square root")
+    factory("run")
+    expect("008", "spec_review")
+    jd = next((proj / "factory/jobs").glob("008-*"))
+    stamp = lambda j, minutes=0: (dt.datetime.fromisoformat(
+        [h["at"] for h in j["history"] if h["to"] == "spec_review"][-1]) + dt.timedelta(minutes=minutes)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")   # GitHub-style "Z" time, relative to the last spec post
+
+    def human(comments, *labels):
+        """Play the human: set the issue comments (replacing the old list) and add labels."""
+        db = json.loads(db_path.read_text())
+        db.setdefault("issue_comments", {})["8"] = comments
+        db["issues"]["8"]["labels"] += [l for l in labels if l not in db["issues"]["8"]["labels"]]
+        db_path.write_text(json.dumps(db))
+
+    def spec_posts():
+        """The spec comments the factory posted on issue 8, oldest first."""
+        return [c["text"] for c in json.loads(db_path.read_text())["comments"]
+                if c["issue"] == "8" and "To approve this spec" in c["text"]]
+
+    labels8 = lambda: json.loads(db_path.read_text())["issues"]["8"]["labels"]
+
+    # --- Round 1 ---
+    j0 = job("008")
+    human([{"author": "h", "created_at": stamp(j0, -5), "kind": "comment", "body": "BEFORE THE SPEC"},
+           {"author": "h", "created_at": stamp(j0, 1), "kind": "comment",
+            "body": "ROUND ONE: please add an error case ~~~~~~ here"}], REVISE)
+    r = factory("run")
+    expect("008", "spec_review")
+    j1 = job("008")
+    if j1.get("spec_round") != 1 or not any(h["from"] == "spec_review" and h["to"] == "spec"
+                                            for h in j1["history"]):
+        sys.exit(f"FAIL: round 1 did not go spec_review -> spec:\n{r.stdout}{r.stderr}")
+    posts = spec_posts()
+    if len(posts) != 2 or not posts[1].startswith("Revised spec (revision 1)") or REVISE not in posts[1]:
+        sys.exit(f"FAIL: expected a second, revised spec comment naming {REVISE}: {posts}")
+    if REVISE in labels8() or "factory:spec-review" not in labels8():
+        sys.exit(f"FAIL: labels after round 1: {labels8()}")
+    fb = (jd / "spec-feedback-1.md").read_text(encoding="utf-8")
+    # The comment has a run of 6 tildes, so the fence must be 7 long: the comment cannot close it.
+    if "UNTRUSTED DATA" not in fb or not fb.rstrip().endswith("~~~~~~~") \
+            or "~~~~~~~text\n--- comment by h" not in fb or "ROUND ONE" not in fb or "BEFORE THE SPEC" in fb:
+        sys.exit(f"FAIL: spec-feedback-1.md:\n{fb}")
+    prompt = (jd / "prompts/spec-writer-round0.md").read_text(encoding="utf-8")
+    for want in ("spec-v1.md", "spec-feedback-1.md", "Spec revision: 1", "UNTRUSTED DATA"):
+        if want not in prompt:
+            sys.exit(f"FAIL: spec-writer prompt misses {want!r}")
+    for f in ("spec-v1.md", "prompts/spec-writer-v1-round0.md", "logs/spec-writer-v1-round0.log"):
+        if not (jd / f).exists():
+            sys.exit(f"FAIL: {f} was not kept")
+    if sent("spec_ready").get("008") != 2:
+        sys.exit(f"FAIL: the revised spec was not announced again: {sent('spec_ready')}")
+    print("ok   round 1: spec rewritten with the new comment, posted again, label removed")
+
+    # --- Round 2: revise and approved together. Only the newest comment counts. ---
+    human([{"author": "h", "created_at": stamp(j1, -5), "kind": "comment", "body": "ROUND ONE again"},
+           {"author": "h", "created_at": stamp(j1, 0), "kind": "comment", "body": "SAME SECOND as the post"},
+           {"author": "h", "created_at": stamp(j1, 1), "kind": "comment",
+            "body": "Factory note: no new comments on the spec. old note"},
+           {"author": "h", "created_at": stamp(j1, 2), "kind": "comment", "body": "ROUND TWO: rename it"}],
+          REVISE, "factory:approved")
+    factory("run")
+    expect("008", "spec_review")
+    j2 = job("008")
+    if j2.get("spec_round") != 2 or any(h["to"] == "build" for h in j2["history"]):
+        sys.exit(f"FAIL: round 2: spec_round {j2.get('spec_round')}, history {j2['history']}")
+    if "factory:approved" in labels8() or REVISE in labels8():
+        sys.exit(f"FAIL: revise must win and remove approved: {labels8()}")
+    fb = (jd / "spec-feedback-2.md").read_text(encoding="utf-8")
+    if "ROUND TWO" not in fb or any(x in fb for x in ("ROUND ONE", "SAME SECOND", "old note")):
+        sys.exit(f"FAIL: spec-feedback-2.md has the wrong comments:\n{fb}")
+    if len(spec_posts()) != 3 or not (jd / "spec-v2.md").exists():
+        sys.exit("FAIL: round 2 did not post a third spec or keep spec-v2.md")
+    print("ok   round 2: revise wins over approved, only the newest comment is used")
+
+    # --- revise without new comments: nothing is rewritten ---
+    human([{"author": "h", "created_at": stamp(j2, 0), "kind": "comment", "body": "ROUND TWO: rename it"}],
+          REVISE)
+    db = json.loads(db_path.read_text())
+    n_comments = len(db["comments"])
+    logs_before = sorted(p.name for p in (jd / "logs").iterdir())
+    factory("run")
+    j3 = job("008")
+    db = json.loads(db_path.read_text())
+    if j3["history"] != j2["history"] or j3["spec_round"] != 2 or REVISE in labels8():
+        sys.exit(f"FAIL: revise without new comments changed the job or kept the label: {labels8()}")
+    if sorted(p.name for p in (jd / "logs").iterdir()) != logs_before:
+        sys.exit("FAIL: an agent ran although there was no new comment")
+    new = [c["text"] for c in db["comments"][n_comments:]]
+    if len(new) != 1 or not new[0].startswith("Factory note: no new comments on the spec."):
+        sys.exit(f"FAIL: expected one 'no new comments' note: {new}")
+    print("ok   revise without new comments: no agent run, a note, label removed")
+
+    # --- the comments cannot be read: the job waits and the label stays ---
+    human([{"author": "h", "created_at": stamp(j2, 3), "kind": "comment", "body": "never read"}], REVISE)
+    db = json.loads(db_path.read_text())
+    db["issue_comments_fail"] = True
+    db_path.write_text(json.dumps(db))
+    r = factory("run")
+    if job("008") != j3 or REVISE not in labels8() or "could not read the issue comments" not in r.stderr:
+        sys.exit(f"FAIL: a failing comment read changed something:\n{r.stderr}")
+    db = json.loads(db_path.read_text())
+    db["issue_comments_fail"] = False
+    db["issues"]["8"]["labels"].remove(REVISE)
+    db_path.write_text(json.dumps(db))
+    print("ok   a failing comment read keeps the job waiting and the label in place")
+
+    # --- approve: the last spec is built ---
+    human([], "factory:approved")
+    factory("run")
+    expect("008", "ready")
+    status = factory("status").stdout
+    if not any(l.startswith(j3["id"]) and "spec=2" in l for l in status.splitlines()):
+        sys.exit(f"FAIL: factory status does not show spec=2:\n{status}")
+    print("ok   approved after two revisions: the job builds, status shows spec=2")
+
+
 def test_auto_merge_rule():
     """wants_auto_merge() says yes only for `auto_merge: low` + `risk: low` + a PR (issue #30).
 
@@ -526,6 +670,10 @@ def test_move_edges():
     if allowed != [("ready", "build")]:
         sys.exit(f"FAIL: allowed edges out of terminal states: {allowed}")
     print("ok   only ready -> build is allowed; every other edge out of ready/needs_human/rejected/failed raises")
+    # Issue #32: a spec waiting for approval may go back to the spec-writer.
+    if "spec" not in orch.TRANSITIONS["spec_review"]:
+        sys.exit("FAIL: spec_review -> spec is not allowed")
+    print("ok   spec_review -> spec is allowed (spec revision)")
 
 
 def test_rounds_left():
@@ -542,16 +690,16 @@ def test_rounds_left():
 
 
 def test_webhook_labels():
-    """The webhook receiver must start a run for the new label too (issue #15)."""
+    """The webhook receiver must start a run for the human labels (issues #15 and #32)."""
     print("== webhook trigger labels")
     import importlib.util
     spec = importlib.util.spec_from_file_location("webhook_under_test", HERE.parent / "webhook_receiver.py")
     wh = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(wh)   # only defines things; the server starts only as a script
-    want = {"factory", "factory:approved", "factory:answered", "factory:changes-requested"}
+    want = {"factory", "factory:approved", "factory:answered", "factory:changes-requested", "factory:revise"}
     if not want <= wh.TRIGGER_LABELS:
         sys.exit(f"FAIL: TRIGGER_LABELS = {wh.TRIGGER_LABELS}")
-    print("ok   factory:changes-requested starts a run")
+    print("ok   factory:changes-requested and factory:revise start a run")
 
 
 def test_telegram_format():

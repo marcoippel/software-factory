@@ -20,6 +20,7 @@ flowchart TD
     C --> D[Spec posted as issue comment]
     D --> G1{{"Human gate<br/>label <code>factory:approved</code>"}}
     G1 -->|not approved| D
+    G1 -->|comments + <code>factory:revise</code>| C
     G1 -->|approved| E[Builder agent<br/>implements on factory/* branch]
     E --> F[checks.py<br/>build, test, format]
     F -->|fail| E
@@ -59,6 +60,7 @@ Then, in the project: fill in `factory/checks.py` (build, test, format), have `C
 1. Create an issue and give it the label `factory`.
 2. Start `/software-factory:run` (or `python3 <plugin>/bin/factory run` in a terminal or CI).
 3. The factory posts the spec as a comment. Happy with it? Give the issue the label `factory:approved`.
+   Not quite? Write on the issue what must change and add the label `factory:revise`. The factory rewrites the spec from the previous version and your new comments, and posts the new version. Repeat until you approve. Without new comments it does nothing and tells you so.
 4. The factory builds, runs `checks.py`, lets the reviewers look and opens a **draft PR**. You review and merge.
 5. If a question comes up (`factory:needs-info`), answer it and add `factory:answered`.
 6. Want changes on a ready draft PR? Write them on the PR (comments or a review) and add the label `factory:changes-requested` to the issue. The factory builds again with your comments (gate, reviews and grades included) and pushes to the same PR. Without new PR comments it does nothing and tells you so.

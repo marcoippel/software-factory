@@ -20,6 +20,10 @@ Contract (see adapters/README.md). Subcommands:
                                        people wrote on the PR: conversation comments (kind "comment"),
                                        review bodies ("review") and inline review comments
                                        ("review-comment", these also carry the file `path`)
+  issue-comments <n>                   JSON list [{author,created_at,kind,body}] of the comments
+                                       on the issue (kind is always "comment"). Same shape as
+                                       pr-feedback. Used when a human adds the `revise` label to
+                                       a job whose spec waits for approval.
   ensure-labels <name>...              create labels if missing
 
 Exit code: 0 on success, the `gh` exit code when `gh` fails, 64 for an unknown subcommand.
@@ -92,6 +96,20 @@ def pr_feedback(url: str) -> list:
     return out
 
 
+def issue_comments(number: str) -> list:
+    """Collect the comments on an issue, in the same shape as pr_feedback().
+
+    `gh issue view --json comments` uses GitHub's own camelCase names (createdAt,
+    author.login). We turn each comment into {author, created_at, kind, body}, so the
+    orchestrator reads issue comments and PR feedback in one way. If gh fails we stop
+    with its exit code (see gh_out), and the orchestrator keeps the job waiting.
+    """
+    view = json.loads(gh_out("issue", "view", number, "--json", "comments") or "{}")
+    login = lambda a: (a or {}).get("login") or ""  # a deleted user has no author object
+    return [{"author": login(c.get("author")), "created_at": c.get("createdAt"),
+             "kind": "comment", "body": c.get("body") or ""} for c in view.get("comments") or []]
+
+
 def main(argv):
     # cmd = the subcommand, a = its arguments (a[0] is the first argument).
     cmd, a = (argv[0] if argv else ""), argv[1:]
@@ -130,6 +148,9 @@ def main(argv):
     elif cmd == "pr-feedback":
         # Our own JSON (not gh's), so the orchestrator gets the same shape on every platform.
         print(json.dumps(pr_feedback(a[0])))
+    elif cmd == "issue-comments":
+        # Our own JSON (not gh's), like pr-feedback, so every platform gives the same shape.
+        print(json.dumps(issue_comments(a[0])))
     elif cmd == "ensure-labels":
         # --force makes this safe to run again: it updates a label that exists instead of failing.
         for label in a:

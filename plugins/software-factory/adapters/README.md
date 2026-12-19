@@ -35,6 +35,10 @@ Subcommands, run from the repository root. See `github.py` for the reference imp
 - `pr-feedback <pr-url>` -> JSON `[{author,created_at,kind,body,path?}]`: everything people wrote on the PR.
   `kind` is `comment` (conversation), `review` (review body) or `review-comment` (inline, with the file `path`).
   `created_at` is an ISO 8601 time. Used when a human adds the `changes_requested` label to a `ready` job.
+- `issue-comments <n>` -> JSON `[{author,created_at,kind,body}]`: the comments on the issue, same shape as
+  `pr-feedback` (`kind` is `comment`). Used when a human adds the `revise` label to a job in `spec_review`:
+  the comments made after the spec was posted go to the spec-writer as untrusted data. A non-zero exit
+  keeps the job waiting, with the label still on the issue, and the next run tries again.
 - `pr-auto-merge <pr-url>`: mark the draft PR ready and turn on the platform's auto-merge (GitHub: squash,
   merged once the required checks pass). Only called with `auto_merge: low` for a low-risk job. A non-zero
   exit is harmless: the job still ends `ready` and the issue comment asks the human to merge by hand.
@@ -59,7 +63,7 @@ notify <event> <job_id> <issue_number> <title> <pr_url_or_dash> <detail>
 | pr_url_or_dash | `https://github.com/…/pull/7` or `-` |
 | detail | `code=PASS, security=PASS` or error snippet |
 
-`spec_ready` is sent once, when a spec waits for human sign-off (state `spec_review`). It is not sent again while the job keeps waiting, and not at all when sign-off is not required. Its detail is like `risk=low · issue #12 · add label factory:approved to start the build`.
+`spec_ready` is sent once per spec version, when a spec waits for human sign-off (state `spec_review`). A spec revised on request (label `factory:revise`) is a new version and is announced again. It is not sent again while the job keeps waiting, and not at all when sign-off is not required. Its detail is like `risk=low · issue #12 · add label factory:approved to start the build`.
 
 Exit code is ignored — a failed notification must never kill a job.
 A missing adapter, one that cannot start, or one that takes longer than 30 seconds is skipped with a warning.
